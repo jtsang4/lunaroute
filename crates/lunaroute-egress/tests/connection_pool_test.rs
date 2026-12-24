@@ -7,122 +7,83 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::sleep;
 
-/// Test that verifies connection reuse works correctly
-///
-/// This test ensures that:
-/// 1. Connections are pooled and reused
-/// 2. Multiple sequential requests work correctly
-/// 3. The pool doesn't accumulate dead connections
+// The server returns the TCP peer address. Consuming the entire body makes
+// the connection eligible for reuse before the next request.
+async fn peer(client: &reqwest::Client, server: &MockServer) -> String {
+    client
+        .get(format!("{}/test/1", server.url()))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .text()
+        .await
+        .unwrap()
+}
+
 #[tokio::test]
 async fn test_connection_pool_reuse() {
-    use lunaroute_egress::client::{HttpClientConfig, create_client};
-
-    let config = HttpClientConfig::default();
-    let client = create_client(&config).unwrap();
-
-    // Start a simple HTTP server for testing
+    let client = lunaroute_egress::client::create_client(&Default::default()).unwrap();
     let server = start_mock_server().await;
-
-    // Make multiple requests to the same server
-    for i in 0..5 {
-        let response = client
-            .get(format!("{}/test/{}", server.url(), i))
-            .send()
-            .await;
-
-        assert!(
-            response.is_ok(),
-            "Request {} should succeed using pooled connections",
-            i
-        );
+    let first = peer(&client, &server).await;
+    for _ in 0..4 {
+        assert_eq!(peer(&client, &server).await, first);
     }
-
     server.shutdown().await;
 }
 
-/// Test that verifies idle connections are eventually removed
-///
-/// This simulates the scenario where:
-/// 1. A connection is used and returned to pool
-/// 2. The connection sits idle beyond pool_idle_timeout (50s)
-/// 3. Next request creates a new connection instead of using stale one
-///
-/// Note: This test is marked #[ignore] because it takes 50+ seconds to run.
-/// Run with: cargo test --package lunaroute-egress --test connection_pool_test -- --ignored
 #[tokio::test]
-#[ignore]
 async fn test_connection_pool_idle_timeout() {
     use lunaroute_egress::client::{HttpClientConfig, create_client};
-
-    let config = HttpClientConfig::default();
+    let config = HttpClientConfig {
+        pool_idle_timeout_secs: 1,
+        ..Default::default()
+    };
     let client = create_client(&config).unwrap();
-
     let server = start_mock_server().await;
-
-    // Make first request to establish connection
-    let response1 = client.get(format!("{}/test/1", server.url())).send().await;
-    assert!(response1.is_ok(), "First request should succeed");
-
-    // Wait for pool_idle_timeout (50 seconds) + buffer
-    eprintln!("Waiting 55 seconds for pool idle timeout...");
-    sleep(Duration::from_secs(55)).await;
-
-    // Make second request - should create new connection, not reuse stale one
-    let response2 = client.get(format!("{}/test/2", server.url())).send().await;
-    assert!(
-        response2.is_ok(),
-        "Second request should succeed after idle timeout"
-    );
-
+    let first = peer(&client, &server).await;
+    assert_eq!(peer(&client, &server).await, first);
+    sleep(Duration::from_millis(1100)).await;
+    assert_ne!(peer(&client, &server).await, first);
     server.shutdown().await;
 }
 
-/// Test that simulates server closing connection while client thinks it's alive
-///
-/// This is the "stuck request" bug scenario:
-/// 1. Client makes request, connection goes to pool
-/// 2. Server closes connection after idle period
-/// 3. Client tries to reuse dead connection
-///
-/// Expected: Request should either succeed immediately (new connection)
-/// or fail fast with connection error (not hang forever)
 #[tokio::test]
 async fn test_server_closes_idle_connection() {
-    use lunaroute_egress::client::{HttpClientConfig, create_client};
-
-    let config = HttpClientConfig::default();
-    let client = create_client(&config).unwrap();
-
-    let server = start_mock_server_with_short_timeout().await;
-
-    // Make first request
-    let response1 = client.get(format!("{}/test/1", server.url())).send().await;
-    assert!(response1.is_ok(), "First request should succeed");
-
-    // Wait for server to close idle connections (5 seconds)
-    sleep(Duration::from_secs(6)).await;
-
-    // Make second request - should handle closed connection gracefully
-    let start = std::time::Instant::now();
-    let response2 = client.get(format!("{}/test/2", server.url())).send().await;
-
-    // Request should either succeed (new connection) or fail fast (not hang)
-    let elapsed = start.elapsed();
-    assert!(
-        elapsed < Duration::from_secs(10),
-        "Request should complete within 10 seconds, got {:?}",
-        elapsed
-    );
-
-    // If it failed, it should be a connection error, not a timeout
-    if let Err(e) = &response2 {
-        eprintln!("Request failed (expected for closed connection): {}", e);
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    let client = lunaroute_egress::client::create_client(&Default::default()).unwrap();
+    for _ in 0..2 {
+        let server = async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut header = Vec::new();
+            while !header.ends_with(b"\r\n\r\n") {
+                header.push(socket.read_u8().await.unwrap());
+            }
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK")
+                .await
+                .unwrap();
+            socket
+        };
+        let request = async { client.get(&url).send().await.unwrap().text().await.unwrap() };
+        let (mut socket, body) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(server, request)
+        })
+        .await
+        .unwrap();
+        assert_eq!(body, "OK");
+        // Wait for the client to observe the FIN before issuing the next request.
+        socket.shutdown().await.unwrap();
+        let bytes = tokio::time::timeout(Duration::from_secs(5), socket.read(&mut [0]))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(bytes, 0);
     }
-
-    server.shutdown().await;
 }
-
-// Mock server helpers
 
 struct MockServer {
     url: String,
@@ -133,44 +94,34 @@ impl MockServer {
     fn url(&self) -> &str {
         &self.url
     }
-
     async fn shutdown(self) {
         let _ = self.shutdown_tx.send(());
     }
 }
 
 async fn start_mock_server() -> MockServer {
-    start_mock_server_with_timeout(Duration::from_secs(300)).await
-}
-
-async fn start_mock_server_with_short_timeout() -> MockServer {
-    start_mock_server_with_timeout(Duration::from_secs(5)).await
-}
-
-async fn start_mock_server_with_timeout(_idle_timeout: Duration) -> MockServer {
-    use axum::{Router, routing::get};
-
+    use axum::{Router, extract::ConnectInfo, routing::get};
+    use std::net::SocketAddr;
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
-
-    let app = Router::new().route("/test/{id}", get(|| async { "OK" }));
-
+    let app = Router::new().route(
+        "/test/{id}",
+        get(|ConnectInfo(addr): ConnectInfo<SocketAddr>| async move { addr.to_string() }),
+    );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-
     tokio::spawn(async move {
-        axum::serve(listener, app)
-            .with_graceful_shutdown(async {
-                shutdown_rx.await.ok();
-            })
-            .await
-            .unwrap();
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(async {
+            shutdown_rx.await.ok();
+        })
+        .await
+        .unwrap();
     });
-
-    // Give server time to start
-    sleep(Duration::from_millis(100)).await;
-
     MockServer {
-        url: format!("http://{}", addr),
+        url: format!("http://{addr}"),
         shutdown_tx,
     }
 }

@@ -578,35 +578,34 @@ mod tests {
     }
 
     #[test]
-    #[ignore] // Slow test: creates ~1.8GB of test data
     fn test_execute_cleanup_size_limit_large() {
         let temp_dir = TempDir::new().unwrap();
-
-        // Create 3 sessions of 600MB each (total 1.8 GB)
-        let session_size = 600 * 1024 * 1024; // 600 MB
-        create_test_session(temp_dir.path(), "2024-01-01", "session1", session_size);
-        create_test_session(temp_dir.path(), "2024-01-02", "session2", session_size);
-        create_test_session(temp_dir.path(), "2024-01-03", "session3", session_size);
-
-        // Set limit to 1GB (will delete at least one session to get under limit)
+        let session_size = 600 * 1024 * 1024;
+        // Retention uses logical file lengths. Sparse files exercise the GiB
+        // threshold without allocating or writing the payloads.
+        for day in 1..=3 {
+            let date = format!("2024-01-0{day}");
+            let path = create_test_session(temp_dir.path(), &date, "session", 0);
+            File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_len(session_size)
+                .unwrap();
+        }
         let policy = RetentionPolicy {
             max_age_days: None,
-            max_total_size_gb: Some(1), // 1 GB
+            max_total_size_gb: Some(1),
             max_total_size_mb: None,
             compress_after_days: None,
             cleanup_interval_minutes: 60,
         };
-
         let stats = execute_cleanup(temp_dir.path(), &policy).unwrap();
-
-        // Should have deleted at least two sessions
-        assert!(stats.sessions_deleted >= 2);
-        assert!(stats.bytes_freed > 0);
-
-        // Verify we're now under the limit
-        let final_usage = calculate_disk_usage(temp_dir.path()).unwrap();
-        let limit_bytes = 1_073_741_824u64; // 1 GB in bytes
-        assert!(final_usage.total_bytes <= limit_bytes);
+        assert_eq!(stats.sessions_deleted, 2);
+        assert_eq!(stats.bytes_freed, 2 * session_size);
+        let remaining = calculate_disk_usage(temp_dir.path()).unwrap();
+        assert_eq!(remaining.total_bytes, session_size);
+        assert_eq!(remaining.session_count, 1);
     }
 
     #[test]

@@ -1,96 +1,17 @@
 # Connection Pool Testing & Monitoring
 
-## Problem Statement
+## Connection lifecycle
 
-**Issue 1: Idle Connection Reuse**
-Requests getting stuck when reusing idle connections that have been closed by upstream servers.
+The HTTP client expires idle pooled connections after 600 seconds by default. Its read timeout resets on each upstream read, so a stream can run longer than 600 seconds while data continues to arrive.
 
-**Root Cause:** HTTP connection pooling without idle timeout causes the client to keep connections forever. When upstream servers (OpenAI, Anthropic) close idle connections after 60-120 seconds, the client tries to reuse dead connections, causing requests to hang.
-
-**Fix:** Configure `pool_idle_timeout(90s)` and `tcp_keepalive(60s)` in the HTTP client.
-
-**Issue 2: Streaming Timeout**
-Requests timing out mid-stream during long-running operations (extended thinking, compaction).
-
-**Root Cause:** The request timeout applies to the entire request duration, including streaming responses. For extended thinking sessions or Claude Code compaction, streaming responses can run for 3-5+ minutes. A 60-second timeout kills the connection mid-stream, leaving it in an inconsistent state in the pool.
-
-**Fix:** Increase `timeout` from 60s to 600s (10 minutes) to accommodate long-running streaming operations while still providing a safety timeout for truly stuck requests.
-
-## Testing Strategy
-
-### 1. Unit Tests (Fast)
-
-Run the regression test that ensures pool configuration is correct:
+## Regression tests
 
 ```bash
-cargo test --package lunaroute-egress test_client_has_pool_idle_timeout_configured
+cargo test -p lunaroute-egress test_client_has_pool_idle_timeout_configured
+cargo test -p lunaroute-egress --test connection_pool_test
 ```
 
-This test verifies the HTTP client is built with the necessary configuration.
-
-### 2. Integration Tests (Medium)
-
-Run connection pool behavior tests:
-
-```bash
-# Basic connection reuse test
-cargo test --package lunaroute-egress --test connection_pool_test test_connection_pool_reuse
-
-# Concurrent requests test
-cargo test --package lunaroute-egress --test connection_pool_test test_concurrent_requests
-
-# Server closes connection test
-cargo test --package lunaroute-egress --test connection_pool_test test_server_closes_idle_connection
-```
-
-### 3. Long-Running Tests (Slow - 95+ seconds)
-
-Run the idle timeout test to verify connections expire correctly:
-
-```bash
-cargo test --package lunaroute-egress --test connection_pool_test -- --ignored
-
-# Or run specific test:
-cargo test --package lunaroute-egress --test connection_pool_test test_connection_pool_idle_timeout -- --ignored
-```
-
-**Note:** This test takes 95+ seconds because it waits for the pool idle timeout (90s).
-
-## Manual Testing
-
-### Reproduce the Bug (Pre-Fix Behavior)
-
-To verify the fix works, you can simulate the stuck request scenario:
-
-1. **Temporarily remove** the pool_idle_timeout from `crates/lunaroute-egress/src/client.rs`:
-   ```rust
-   // Comment out this line:
-   // .pool_idle_timeout(Duration::from_secs(90))
-   ```
-
-2. **Start LunaRoute:**
-   ```bash
-   cargo run --package lunaroute-server --release
-   ```
-
-3. **Make a request:**
-   ```bash
-   curl http://localhost:8081/v1/chat/completions \
-     -H "Content-Type: application/json" \
-     -d '{"model": "gpt-4o-mini", "messages": [{"role": "user", "content": "Hello"}]}'
-   ```
-
-4. **Wait 90 seconds** (for upstream to close the connection)
-
-5. **Make another request** - it should hang/timeout
-
-6. **Restore the fix** and verify it works:
-   ```rust
-   // Uncomment:
-   .pool_idle_timeout(Duration::from_secs(90))
-   ```
-
-7. **Repeat steps 2-5** - requests should work correctly
+The local server returns its TCP peer address. The tests verify that sequential requests reuse a connection, that a one-second idle timeout changes the peer address after expiry, and that the client reconnects after the server closes an idle socket. Concurrent requests exercise pool contention.
 
 ## Production Monitoring
 
@@ -206,10 +127,10 @@ If you need to adjust pool settings:
 ```rust
 // crates/lunaroute-egress/src/client.rs
 .pool_max_idle_per_host(32)        // Max pooled connections per host
-.pool_idle_timeout(90)              // Expire after 90s idle
-.tcp_keepalive(60)                  // Send TCP keepalive every 60s
-.timeout(600)                       // Request timeout after 600s (10 min for streaming)
-.connect_timeout(10)                // Connection timeout after 10s
+.pool_idle_timeout(Duration::from_secs(600))
+.tcp_keepalive(Duration::from_secs(60))
+.read_timeout(Duration::from_secs(600))
+.connect_timeout(Duration::from_secs(10))
 ```
 
 ### Tuning Recommendations

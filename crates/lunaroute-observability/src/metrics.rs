@@ -801,17 +801,14 @@ impl Metrics {
     /// - `tcp_keepalive_secs`: TCP keepalive interval in seconds
     ///
     /// # Example
-    /// ```ignore
-    /// // In OpenAIConnector::new():
-    /// metrics.record_pool_configuration(
-    ///     "openai",
-    ///     "openai_compatible",
-    ///     config.client_config.pool_max_idle_per_host,
-    ///     config.client_config.pool_idle_timeout_secs,
-    ///     config.client_config.timeout_secs,
-    ///     config.client_config.connect_timeout_secs,
-    ///     config.client_config.tcp_keepalive_secs,
-    /// );
+    /// ```
+    /// use lunaroute_observability::Metrics;
+    ///
+    /// let metrics = Metrics::new().unwrap();
+    /// metrics.record_pool_configuration("openai", "openai_compatible", 32, 600, 600, 10, 60);
+    /// let timeout = metrics.pool_config
+    ///     .with_label_values(&["openai:openai_compatible", "idle_timeout_secs"]);
+    /// assert_eq!(timeout.get(), 600.0);
     /// ```
     #[allow(clippy::too_many_arguments)]
     pub fn record_pool_configuration(

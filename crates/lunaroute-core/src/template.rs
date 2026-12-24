@@ -201,7 +201,9 @@ impl TemplateContext {
 ///
 /// # Examples
 ///
-/// ```ignore
+/// ```
+/// use lunaroute_core::template::{substitute_string, TemplateContext};
+///
 /// let mut ctx = TemplateContext::new("req-123".to_string(), "openai".to_string(), "gpt-4".to_string());
 /// let result = substitute_string("Request: ${request_id}", &mut ctx);
 /// assert_eq!(result, "Request: req-123");
