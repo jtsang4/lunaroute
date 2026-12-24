@@ -499,8 +499,7 @@ pub async fn proxy_request(
     }
     let url = provider.build_url(path);
 
-    let mut request_headers = forwardable_headers(&headers);
-    request_headers.remove("host");
+    let mut request_headers = upstream_request_headers(&headers);
 
     // Client credentials determine the account and billing mode. Server keys are fallbacks.
     if !has_client_auth(&request_headers) && !provider.api_key.is_empty() {
@@ -559,6 +558,19 @@ fn has_client_auth(headers: &HeaderMap) -> bool {
             .iter()
             .any(|value| !value.as_bytes().is_empty())
     })
+}
+
+/// Client headers to send upstream, without those that describe the inbound hop.
+///
+/// Cloudflare adds `cf-*` headers when it fronts this proxy. An upstream that is also
+/// behind Cloudflare, such as chatgpt.com, answers 403 to requests that carry them.
+pub(crate) fn upstream_request_headers(headers: &HeaderMap) -> HeaderMap {
+    let mut forwarded = forwardable_headers(headers);
+    forwarded.remove("host");
+    for name in headers.keys().filter(|k| k.as_str().starts_with("cf-")) {
+        forwarded.remove(name);
+    }
+    forwarded
 }
 
 /// Preserve repeated end-to-end headers while rebuilding HTTP framing.

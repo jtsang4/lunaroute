@@ -907,12 +907,19 @@ async fn subscriptions_api_keys_and_oauth_have_disjoint_upstreams() {
             &claude,
         ),
         (
+            "/v1/messages/count_tokens",
+            "/v1/messages/count_tokens",
+            "Bearer sk-ant-oat-test",
+            &claude,
+        ),
+        (
             "/backend-api/codex/responses",
             "/backend-api/codex/responses",
             jwt,
             &codex,
         ),
         ("/v1/responses", "/v1/responses", "Bearer sk-client", &api),
+        ("/v1/embeddings", "/v1/embeddings", "Bearer sk-client", &api),
         ("/responses", "/backend-api/codex/responses", jwt, &codex),
         ("/v1/models", "/backend-api/codex/models", jwt, &codex),
         ("/models", "/v1/models", "Bearer sk-client", &api),
@@ -985,6 +992,10 @@ async fn subscriptions_api_keys_and_oauth_have_disjoint_upstreams() {
         let get = path.ends_with("models") || path.contains("/wham/");
         let mut request = Request::builder()
             .uri(format!("{path}?a=1&a=b%2Fc"))
+            // Cloudflare rejects requests that arrive with its own headers already set.
+            .header("cf-connecting-ip", "203.0.113.1")
+            .header("cf-visitor", r#"{"scheme":"https"}"#)
+            .header("cf-ray", "client-NRT")
             .method(if get { Method::GET } else { Method::POST });
         if !token.is_empty() {
             request = request.header("authorization", token);
@@ -1017,6 +1028,10 @@ async fn subscriptions_api_keys_and_oauth_have_disjoint_upstreams() {
         assert_eq!(received.len(), before + 1, "{path}");
         let req = received.last().unwrap();
         assert_eq!(req.url.path(), target);
+        assert!(
+            !req.headers.keys().any(|k| k.as_str().starts_with("cf-")),
+            "{path}"
+        );
         assert_eq!(req.url.query(), Some("a=1&a=b%2Fc"));
         assert_eq!(req.body, body.as_bytes());
         assert_eq!(
@@ -1109,6 +1124,7 @@ async fn codex_models_preserves_queries_etags_headers_and_raw_errors() {
                 ResponseTemplate::new(status)
                     .insert_header("etag", r#""catalog""#)
                     .insert_header("location", "/unexpected")
+                    .insert_header("cf-ray", "upstream-NRT")
                     .append_header("set-cookie", "a=one")
                     .append_header("set-cookie", "b=two")
                     .set_body_string(body),
@@ -1148,6 +1164,7 @@ async fn codex_models_preserves_queries_etags_headers_and_raw_errors() {
         assert_eq!(response.status(), status);
         assert_eq!(response.headers()["etag"], r#""catalog""#);
         assert_eq!(response.headers()["location"], "/unexpected");
+        assert_eq!(response.headers()["cf-ray"], "upstream-NRT");
         assert_eq!(response.headers().get_all("set-cookie").iter().count(), 2);
         assert_eq!(
             axum::body::to_bytes(response.into_body(), 1024)

@@ -98,8 +98,11 @@ const END: &str =
 async fn exercise(path: &str, store: Arc<dyn SessionStore>) {
     let listener = listen().await;
     let base = proxy(&format!("http://{}", listener.local_addr().unwrap()), store).await;
-    let req = client(&base, path);
+    let mut req = client(&base, path);
     let expected = req.headers().clone();
+    for (name, value) in [("cf-connecting-ip", "203.0.113.1"), ("cf-ray", "client")] {
+        req.headers_mut().insert(name, value.parse().unwrap());
+    }
     let upstream = tokio::spawn(async move {
         let (tcp, _) = listener.accept().await.unwrap();
         #[expect(
@@ -107,6 +110,7 @@ async fn exercise(path: &str, store: Arc<dyn SessionStore>) {
             reason = "tungstenite fixes the handshake error type"
         )]
         let mut ws = accept_hdr_async(tcp, move |req: &Request, mut res: Response| {
+            assert!(!req.headers().keys().any(|k| k.as_str().starts_with("cf-")));
             assert_eq!(req.uri(), "/backend-api/codex/responses?a=%2F&a=+");
             for (key, value) in expected.iter().filter(|(key, _)| *key != "host") {
                 assert_eq!(req.headers()[key], *value, "{key}");

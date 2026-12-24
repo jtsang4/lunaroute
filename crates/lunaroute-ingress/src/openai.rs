@@ -3,7 +3,7 @@
 use crate::responses;
 
 use crate::{
-    bypass::forwardable_headers,
+    bypass::{forwardable_headers, upstream_request_headers},
     types::{IngressError, IngressResult},
 };
 use axum::{
@@ -934,8 +934,13 @@ async fn native_passthrough(
         && (state.session_store.is_some()
             || state.metrics.is_some()
             || state.stats_tracker.is_some());
-    let request =
-        connector.native_request(target, method, suffix, forwardable_headers(&headers), false);
+    let request = connector.native_request(
+        target,
+        method,
+        suffix,
+        upstream_request_headers(&headers),
+        false,
+    );
     let Ok(request) = request else {
         return StatusCode::BAD_GATEWAY.into_response();
     };
@@ -1334,8 +1339,7 @@ pub async fn chat_completions_passthrough(
         tracing::debug!("📍 Using client-provided session ID: {}", sid);
     }
 
-    let mut passthrough_headers = forwardable_headers(&headers);
-    passthrough_headers.remove("host");
+    let passthrough_headers = upstream_request_headers(&headers);
 
     // Extract session ID from metadata (reserved for future use)
     let _session_id = req

@@ -1,7 +1,7 @@
 //! Anthropic ingress adapter
 
 use crate::{
-    bypass::forwardable_headers,
+    bypass::{forwardable_headers, upstream_request_headers},
     types::{IngressError, IngressResult},
 };
 use axum::{
@@ -1484,9 +1484,7 @@ pub async fn messages_passthrough(
         .and_then(|m| m.get("user_id"))
         .and_then(extract_session_id_from_user_id);
 
-    let mut request_headers = forwardable_headers(&headers);
-    request_headers.remove("host");
-    let passthrough_headers = request_headers;
+    let passthrough_headers = upstream_request_headers(&headers);
 
     let is_streaming = req.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
 

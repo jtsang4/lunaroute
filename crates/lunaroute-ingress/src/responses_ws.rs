@@ -2,7 +2,7 @@
 //! negotiated extensions and wire bytes so neither hop synthesizes control frames.
 
 use crate::{
-    bypass::{forwardable_headers, openai_target},
+    bypass::{forwardable_headers, openai_target, upstream_request_headers},
     openai::{OpenAIPassthroughState, raw_response},
     responses::{Context, Turn},
 };
@@ -27,11 +27,10 @@ use tokio_tungstenite::tungstenite::{
     },
 };
 
-fn upgrade_headers(headers: &HeaderMap) -> HeaderMap {
-    let mut result = forwardable_headers(headers);
-    result.insert("connection", "Upgrade".parse().unwrap());
-    result.insert("upgrade", "websocket".parse().unwrap());
-    result
+fn upgrade_headers(mut headers: HeaderMap) -> HeaderMap {
+    headers.insert("connection", "Upgrade".parse().unwrap());
+    headers.insert("upgrade", "websocket".parse().unwrap());
+    headers
 }
 
 fn has_token(headers: &HeaderMap, key: &str, token: &str) -> bool {
@@ -65,9 +64,13 @@ pub async fn responses_ws_handler(
     };
     let responses = suffix.split('?').next() == Some("/responses");
     let expected = derive_accept_key(key.as_bytes());
-    let Ok(request) =
-        connector.native_request(target, Method::GET, suffix, upgrade_headers(headers), true)
-    else {
+    let Ok(request) = connector.native_request(
+        target,
+        Method::GET,
+        suffix,
+        upgrade_headers(upstream_request_headers(headers)),
+        true,
+    ) else {
         return StatusCode::BAD_GATEWAY.into_response();
     };
     let Ok(upstream) = request.send().await else {
@@ -86,7 +89,7 @@ pub async fn responses_ws_handler(
         return StatusCode::BAD_GATEWAY.into_response();
     }
     let mut response = StatusCode::SWITCHING_PROTOCOLS.into_response();
-    *response.headers_mut() = upgrade_headers(upstream.headers());
+    *response.headers_mut() = upgrade_headers(forwardable_headers(upstream.headers()));
     let extensions = upstream
         .headers()
         .get("sec-websocket-extensions")
