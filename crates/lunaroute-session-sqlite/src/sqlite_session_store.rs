@@ -606,12 +606,6 @@ mod tests {
         assert_eq!(sessions.len(), 0);
     }
 
-    // TODO: Re-enable this test once the SqliteWriter.get_aggregates() bug is fixed
-    // The issue is that AVG(total_duration_ms) returns INTEGER 0 instead of REAL 0.0
-    // when querying sessions without completed duration data.
-    // This is a bug in lunaroute-session/src/sqlite_writer.rs line ~1228
-    // The query should use: COALESCE(CAST(AVG(total_duration_ms) AS REAL), 0.0)
-    #[ignore]
     #[tokio::test]
     async fn test_get_stats() {
         use lunaroute_core::SessionStore;
@@ -624,12 +618,22 @@ mod tests {
             .await
             .unwrap();
 
-        // Write a test session first to avoid empty database issues
+        let now = chrono::Utc::now();
+        let range = serde_json::json!({
+            "start": now - chrono::Duration::hours(1),
+            "end": now + chrono::Duration::hours(1)
+        });
+        let empty = store.get_stats(None, range.clone()).await.unwrap();
+        assert_eq!(empty["total_sessions"], 0);
+        assert_eq!(empty["successful_sessions"], 0);
+        assert_eq!(empty["failed_sessions"], 0);
+        assert_eq!(empty["avg_duration_ms"], 0.0);
+
         let event = serde_json::json!({
             "type": "started",
             "session_id": "test-session-stats",
             "request_id": "req-1",
-            "timestamp": "2024-06-01T00:00:00Z",
+            "timestamp": now,
             "model_requested": "gpt-4",
             "provider": "openai",
             "listener": "openai",
@@ -642,17 +646,13 @@ mod tests {
         });
         store.write_event(None, event).await.unwrap();
 
-        // Give the writer time to process
-        tokio::time::sleep(tokio::time::Duration::from_millis(200)).await;
-
-        // Get stats with a time range
-        let time_range = serde_json::json!({
-            "start": "2024-01-01T00:00:00Z",
-            "end": "2024-12-31T23:59:59Z"
-        });
-        let stats = store.get_stats(None, time_range).await.unwrap();
-        assert!(stats.is_object());
-        assert!(stats.get("total_sessions").is_some());
+        store.flush().await.unwrap();
+        let stats = store.get_stats(None, range).await.unwrap();
+        assert_eq!(stats["total_sessions"], 1);
+        assert_eq!(stats["successful_sessions"], 0);
+        assert_eq!(stats["failed_sessions"], 0);
+        assert_eq!(stats["avg_duration_ms"], 0.0);
+        assert_eq!(stats["sessions_by_provider"]["openai"], 1);
     }
 
     #[tokio::test]

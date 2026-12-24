@@ -1441,12 +1441,12 @@ impl SqliteWriter {
         let agg_query = format!(
             "SELECT
                 COUNT(*) as total,
-                SUM(CASE WHEN success = 1 THEN 1 ELSE 0 END) as successful,
-                SUM(CASE WHEN success = 0 THEN 1 ELSE 0 END) as failed,
+                COUNT(CASE WHEN success = 1 THEN 1 END) as successful,
+                COUNT(CASE WHEN success = 0 THEN 1 END) as failed,
                 COALESCE(SUM(total_tokens), 0) as total_tokens,
                 COALESCE(SUM(input_tokens), 0) as total_input,
                 COALESCE(SUM(output_tokens), 0) as total_output,
-                COALESCE(AVG(total_duration_ms), 0) as avg_duration
+                COALESCE(AVG(total_duration_ms), 0.0) as avg_duration
              FROM sessions {}",
             if where_clause.is_empty() {
                 String::new()
