@@ -1508,10 +1508,16 @@ struct OpenAIFunctionCallDelta {
 // Conversion functions
 
 fn to_openai_request(req: NormalizedRequest) -> Result<OpenAIChatRequest> {
-    let messages = req
-        .messages
+    let system = req.system.map(|content| OpenAIMessage {
+        role: "system".into(),
+        content: Some(content),
+        name: None,
+        tool_calls: None,
+        tool_call_id: None,
+    });
+    let messages = system
         .into_iter()
-        .map(|msg| {
+        .chain(req.messages.into_iter().map(|msg| {
             let role = match msg.role {
                 Role::System => "system",
                 Role::User => "user",
@@ -1568,7 +1574,7 @@ fn to_openai_request(req: NormalizedRequest) -> Result<OpenAIChatRequest> {
                 tool_calls,
                 tool_call_id: msg.tool_call_id,
             }
-        })
+        }))
         .collect();
 
     let tools = if req.tools.is_empty() {

@@ -904,7 +904,7 @@ Documentation deferred to future iterations as code is well-tested and self-docu
 - **73.35% code coverage** (2042/2784 lines)
 - **11 integration test files** (with wiremock mocks + real API tests)
 - **0 clippy warnings**
-- Real API tests marked `#[ignore]` to prevent accidental costs
+- Live provider checks require explicit opt-in with `LUNAROUTE_LIVE_API_TESTS=1`
 - Router integration tests cover:
   - Routing with fallback recovery
   - Circuit breaker lifecycle (open/close/half-open)

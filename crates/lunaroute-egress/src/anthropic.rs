@@ -545,29 +545,19 @@ struct AnthropicUsage {
 // Conversion functions
 
 fn to_anthropic_request(req: NormalizedRequest) -> Result<AnthropicRequest> {
-    // Extract system message if present
-    let system = req
-        .messages
-        .iter()
-        .find(|m| m.role == Role::System)
-        .and_then(|m| match &m.content {
-            MessageContent::Text(text) => Some(text.clone()),
+    let mut instructions: Vec<_> = req.system.into_iter().collect();
+    for message in req.messages.iter().filter(|m| m.role == Role::System) {
+        match &message.content {
+            MessageContent::Text(text) => instructions.push(text.clone()),
             MessageContent::Parts(parts) => {
-                // Concatenate all text parts
-                let texts: Vec<String> = parts
-                    .iter()
-                    .filter_map(|p| match p {
-                        ContentPart::Text { text } => Some(text.clone()),
-                        _ => None,
-                    })
-                    .collect();
-                if texts.is_empty() {
-                    None
-                } else {
-                    Some(texts.join("\n"))
-                }
+                instructions.extend(parts.iter().filter_map(|part| match part {
+                    ContentPart::Text { text } => Some(text.clone()),
+                    _ => None,
+                }))
             }
-        });
+        }
+    }
+    let system = (!instructions.is_empty()).then(|| instructions.join("\n"));
 
     // Convert non-system messages
     let messages: Vec<AnthropicMessage> = req
