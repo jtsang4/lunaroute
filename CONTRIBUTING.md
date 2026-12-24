@@ -18,7 +18,7 @@ cd lunaroute
 cargo build
 
 # Run tests
-cargo test --workspace --all-features
+make test
 
 # Run with logging
 RUST_LOG=debug cargo run --package lunaroute-server
@@ -36,12 +36,25 @@ cargo fmt --all
 cargo clippy --workspace --all-features -- -D warnings
 
 # Run tests
-cargo test --workspace --all-features
+make test
 
 # Check coverage (optional)
 cargo install cargo-tarpaulin
-cargo tarpaulin --workspace --all-features
+cargo tarpaulin --workspace
 ```
+
+### PostgreSQL tests
+
+`make test` runs locally without external services. For the database suite, set `TEST_DATABASE_URL` to a disposable PostgreSQL instance with permission to create databases. SQLx creates a database per test and removes it on success.
+
+```bash
+make test-postgres
+
+# Run every workspace feature including the PostgreSQL tests.
+DATABASE_URL="$TEST_DATABASE_URL" cargo test --workspace --all-features
+```
+
+[Provider contract tests](crates/lunaroute-integration-tests/README.md) use local HTTP fixtures by default.
 
 ## CI/CD
 
@@ -50,7 +63,7 @@ cargo tarpaulin --workspace --all-features
 The CI pipeline runs automatically on every push and pull request:
 
 - **Check**: `cargo check` on all features
-- **Test**: Full test suite on Ubuntu and macOS (stable + beta)
+- **Test**: Local tests on Ubuntu and macOS (stable + beta), plus an isolated PostgreSQL 17 job
 - **Format**: `cargo fmt --check`
 - **Clippy**: Linting with warnings treated as errors
 - **Coverage**: Code coverage via tarpaulin (uploaded to Codecov)

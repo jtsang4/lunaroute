@@ -221,6 +221,7 @@ impl PostgresSessionStore {
     ) -> Result<()> {
         if let SessionEvent::RequestRecorded {
             session_id,
+            request_id,
             request_text,
             estimated_tokens,
             ..
@@ -231,13 +232,14 @@ impl PostgresSessionStore {
                 UPDATE sessions SET
                     request_text = $3,
                     input_tokens = $4
-                WHERE tenant_id = $1 AND session_id = $2
+                WHERE tenant_id = $1 AND session_id = $2 AND request_id = $5
                 "#,
             )
             .bind(tenant_id.as_uuid())
             .bind(session_id)
             .bind(request_text)
             .bind(*estimated_tokens as i32)
+            .bind(request_id)
             .execute(&*self.pool)
             .await
             .map_err(|e| Error::SessionStore(format!("Failed to update request: {}", e)))?;
@@ -268,8 +270,12 @@ impl PostgresSessionStore {
                     thinking_tokens = $5,
                     model_used = $6,
                     provider_latency_ms = $7,
-                    total_tokens = input_tokens + $4
-                WHERE tenant_id = $1 AND session_id = $2
+                    input_tokens = $8,
+                    total_tokens = $9,
+                    reasoning_tokens = $10,
+                    cache_read_tokens = $11,
+                    cache_creation_tokens = $12
+                WHERE tenant_id = $1 AND session_id = $2 AND request_id = $13
                 "#,
             )
             .bind(tenant_id.as_uuid())
@@ -279,6 +285,12 @@ impl PostgresSessionStore {
             .bind(stats.tokens.thinking_tokens.map(|t| t as i32))
             .bind(model_used)
             .bind(stats.provider_latency_ms as i64)
+            .bind(stats.tokens.input_tokens as i32)
+            .bind(stats.tokens.total_tokens as i32)
+            .bind(stats.tokens.reasoning_tokens.map(|t| t as i32))
+            .bind(stats.tokens.cache_read_tokens.map(|t| t as i32))
+            .bind(stats.tokens.cache_creation_tokens.map(|t| t as i32))
+            .bind(request_id)
             .execute(&*self.pool)
             .await
             .map_err(|e| Error::SessionStore(format!("Failed to update response: {}", e)))?;
@@ -322,84 +334,59 @@ impl PostgresSessionStore {
 
             // Record tool calls if any
             for tool_call in &stats.tool_calls {
-                self.handle_tool_call(tenant_id, session_id, tool_call)
+                self.handle_tool_call(tenant_id, session_id, request_id, tool_call, None)
                     .await?;
             }
         }
         Ok(())
     }
 
-    /// Handle tool call recording
+    // A tool can be reported individually and in the response summary.
+    // Both representations share the request's partition timestamp.
     async fn handle_tool_call(
         &self,
         tenant_id: TenantId,
         session_id: &str,
-        tool_call: &lunaroute_core::events::ToolCallStats,
+        request_id: &str,
+        tool: &lunaroute_core::events::ToolCallStats,
+        arguments: Option<&str>,
     ) -> Result<()> {
         sqlx::query(
             r#"
-            INSERT INTO tool_call_executions (
-                tenant_id, session_id, request_id, created_at,
-                tool_call_id, tool_name, execution_time_ms, input_size_bytes,
+            INSERT INTO tool_call_executions AS calls (
+                tenant_id, session_id, request_id, created_at, tool_call_id,
+                tool_name, tool_arguments, execution_time_ms, input_size_bytes,
                 output_size_bytes, success
-            ) VALUES ($1, $2, '', NOW(), $3, $4, $5, $6, $7, $8)
+            ) VALUES ($1, $2, $3, COALESCE((
+                SELECT created_at FROM sessions
+                WHERE tenant_id = $1 AND session_id = $2 AND request_id = $3
+                ORDER BY created_at DESC LIMIT 1
+            ), NOW()), $4, $5, $6, $7, $8, $9, $10)
+            ON CONFLICT (tenant_id, created_at, session_id, tool_call_id) DO UPDATE SET
+                tool_arguments = COALESCE(EXCLUDED.tool_arguments, calls.tool_arguments),
+                execution_time_ms = COALESCE(EXCLUDED.execution_time_ms, calls.execution_time_ms),
+                input_size_bytes = GREATEST(EXCLUDED.input_size_bytes, calls.input_size_bytes),
+                output_size_bytes = COALESCE(EXCLUDED.output_size_bytes, calls.output_size_bytes),
+                success = COALESCE(EXCLUDED.success, calls.success)
             "#,
         )
         .bind(tenant_id.as_uuid())
         .bind(session_id)
-        .bind(&tool_call.tool_call_id)
-        .bind(&tool_call.tool_name)
-        .bind(tool_call.execution_time_ms.map(|t| t as i64))
-        .bind(tool_call.input_size_bytes as i64)
-        .bind(tool_call.output_size_bytes.map(|s| s as i64))
-        .bind(tool_call.success)
+        .bind(request_id)
+        .bind(
+            tool.tool_call_id
+                .clone()
+                .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
+        )
+        .bind(&tool.tool_name)
+        .bind(arguments)
+        .bind(tool.execution_time_ms.map(|t| t as i64))
+        .bind(tool.input_size_bytes as i64)
+        .bind(tool.output_size_bytes.map(|s| s as i64))
+        .bind(tool.success)
         .execute(&*self.pool)
         .await
         .map_err(|e| Error::SessionStore(format!("Failed to insert tool call: {}", e)))?;
-
-        Ok(())
-    }
-
-    /// Handle SessionEvent::ToolCallRecorded
-    async fn handle_tool_call_recorded_event(
-        &self,
-        tenant_id: TenantId,
-        event: &SessionEvent,
-    ) -> Result<()> {
-        if let SessionEvent::ToolCallRecorded {
-            session_id,
-            tool_name,
-            tool_call_id,
-            execution_time_ms,
-            input_size_bytes,
-            output_size_bytes,
-            success,
-            tool_arguments,
-            ..
-        } = event
-        {
-            sqlx::query(
-                r#"
-                INSERT INTO tool_call_executions (
-                    tenant_id, session_id, request_id, created_at,
-                    tool_call_id, tool_name, tool_arguments, execution_time_ms,
-                    input_size_bytes, output_size_bytes, success
-                ) VALUES ($1, $2, '', NOW(), $3, $4, $5, $6, $7, $8, $9)
-                "#,
-            )
-            .bind(tenant_id.as_uuid())
-            .bind(session_id)
-            .bind(tool_call_id)
-            .bind(tool_name)
-            .bind(tool_arguments)
-            .bind(execution_time_ms.map(|t| t as i64))
-            .bind(*input_size_bytes as i64)
-            .bind(output_size_bytes.map(|s| s as i64))
-            .bind(success)
-            .execute(&*self.pool)
-            .await
-            .map_err(|e| Error::SessionStore(format!("Failed to insert tool call: {}", e)))?;
-        }
         Ok(())
     }
 
@@ -411,6 +398,8 @@ impl PostgresSessionStore {
     ) -> Result<()> {
         if let SessionEvent::Completed {
             session_id,
+            request_id,
+            timestamp,
             success,
             error,
             finish_reason,
@@ -421,12 +410,17 @@ impl PostgresSessionStore {
             sqlx::query(
                 r#"
                 UPDATE sessions SET
-                    completed_at = NOW(),
+                    completed_at = $7,
                     success = $3,
                     error_message = $4,
                     finish_reason = $5,
-                    total_duration_ms = $6
-                WHERE tenant_id = $1 AND session_id = $2
+                    total_duration_ms = $6,
+                    input_tokens = COALESCE(NULLIF($8, 0), input_tokens),
+                    output_tokens = COALESCE(NULLIF($9, 0), output_tokens),
+                    total_tokens = COALESCE(NULLIF($10, 0), total_tokens),
+                    reasoning_tokens = COALESCE(NULLIF($11, 0), reasoning_tokens),
+                    cache_read_tokens = COALESCE(NULLIF($12, 0), cache_read_tokens)
+                WHERE tenant_id = $1 AND session_id = $2 AND request_id = $13
                 "#,
             )
             .bind(tenant_id.as_uuid())
@@ -435,6 +429,13 @@ impl PostgresSessionStore {
             .bind(error)
             .bind(finish_reason)
             .bind(final_stats.total_duration_ms as i64)
+            .bind(timestamp)
+            .bind(final_stats.total_tokens.total_input as i32)
+            .bind(final_stats.total_tokens.total_output as i32)
+            .bind(final_stats.total_tokens.grand_total as i32)
+            .bind(final_stats.total_tokens.total_reasoning as i32)
+            .bind(final_stats.total_tokens.total_cache_read as i32)
+            .bind(request_id)
             .execute(&*self.pool)
             .await
             .map_err(|e| Error::SessionStore(format!("Failed to complete session: {}", e)))?;
@@ -448,7 +449,7 @@ impl PostgresSessionStore {
                         time_to_first_token_ms, total_chunks, streaming_duration_ms,
                         avg_chunk_latency_ms, p50_chunk_latency_ms, p95_chunk_latency_ms,
                         p99_chunk_latency_ms, max_chunk_latency_ms, min_chunk_latency_ms
-                    ) VALUES ($1, $2, '', NOW(), $3, $4, $5, $6, $7, $8, $9, $10, $11)
+                    ) VALUES ($1, $2, $12, $13, $3, $4, $5, $6, $7, $8, $9, $10, $11)
                     ON CONFLICT (tenant_id, created_at, session_id) DO NOTHING
                     "#,
                 )
@@ -463,9 +464,13 @@ impl PostgresSessionStore {
                 .bind(streaming_stats.p99_chunk_latency_ms.map(|v| v as i64))
                 .bind(streaming_stats.max_chunk_latency_ms as i64)
                 .bind(streaming_stats.min_chunk_latency_ms as i64)
+                .bind(request_id)
+                .bind(timestamp)
                 .execute(&*self.pool)
                 .await
-                .ok();
+                .map_err(|e| {
+                    Error::SessionStore(format!("Failed to record stream metrics: {e}"))
+                })?;
             }
         }
         Ok(())
@@ -502,6 +507,7 @@ impl PostgresSessionStore {
     ) -> Result<()> {
         if let SessionEvent::StatsUpdated {
             session_id,
+            request_id,
             token_updates: Some(tokens),
             model_used,
             ..
@@ -515,7 +521,7 @@ impl PostgresSessionStore {
                     thinking_tokens = $5,
                     total_tokens = $3 + $4,
                     model_used = COALESCE($6, model_used)
-                WHERE tenant_id = $1 AND session_id = $2
+                WHERE tenant_id = $1 AND session_id = $2 AND request_id = $7
                 "#,
             )
             .bind(tenant_id.as_uuid())
@@ -524,9 +530,10 @@ impl PostgresSessionStore {
             .bind(tokens.total_output as i32)
             .bind(tokens.total_thinking as i32)
             .bind(model_used)
+            .bind(request_id)
             .execute(&*self.pool)
             .await
-            .ok();
+            .map_err(|e| Error::SessionStore(format!("Failed to update stats: {e}")))?;
         }
         Ok(())
     }
@@ -576,9 +583,34 @@ impl SessionStore for PostgresSessionStore {
             SessionEvent::ResponseRecorded { .. } => {
                 self.handle_response_recorded_event(tenant_id, &event).await
             }
-            SessionEvent::ToolCallRecorded { .. } => {
-                self.handle_tool_call_recorded_event(tenant_id, &event)
-                    .await
+            SessionEvent::ToolCallRecorded {
+                session_id,
+                request_id,
+                tool_name,
+                tool_call_id,
+                execution_time_ms,
+                input_size_bytes,
+                output_size_bytes,
+                success,
+                tool_arguments,
+                ..
+            } => {
+                let tool = lunaroute_core::events::ToolCallStats {
+                    tool_name: tool_name.clone(),
+                    tool_call_id: Some(tool_call_id.clone()),
+                    execution_time_ms: *execution_time_ms,
+                    input_size_bytes: *input_size_bytes,
+                    output_size_bytes: *output_size_bytes,
+                    success: *success,
+                };
+                self.handle_tool_call(
+                    tenant_id,
+                    session_id,
+                    request_id,
+                    &tool,
+                    tool_arguments.as_deref(),
+                )
+                .await
             }
             SessionEvent::Completed { .. } => self.handle_completed_event(tenant_id, &event).await,
             SessionEvent::StatsUpdated { .. } => {
@@ -633,7 +665,7 @@ impl SessionStore for PostgresSessionStore {
                     provider, model_requested, model_used, success,
                     error_message, finish_reason, total_duration_ms,
                     input_tokens, output_tokens, total_tokens, is_streaming,
-                    client_ip::TEXT as client_ip
+                    host(client_ip) AS client_ip
                 FROM sessions
                 WHERE tenant_id = $1
                 ORDER BY created_at DESC
@@ -708,10 +740,10 @@ impl SessionStore for PostgresSessionStore {
                     provider, model_requested, model_used, success,
                     error_message, finish_reason, total_duration_ms,
                     input_tokens, output_tokens, total_tokens, is_streaming,
-                    client_ip::TEXT as client_ip
+                    host(client_ip) AS client_ip
                 FROM sessions
                 WHERE tenant_id = $1 AND session_id = $2
-                LIMIT 1
+                ORDER BY created_at DESC LIMIT 1
                 "#,
             )
             .bind(tenant_id.as_uuid())
@@ -846,7 +878,7 @@ impl SessionStore for PostgresSessionStore {
                     provider, model_requested, model_used, success,
                     error_message, finish_reason, total_duration_ms,
                     input_tokens, output_tokens, total_tokens, is_streaming,
-                    client_ip::TEXT as client_ip
+                    host(client_ip) AS client_ip
                 FROM sessions
                 WHERE tenant_id = $1
                 ORDER BY created_at DESC
@@ -901,107 +933,13 @@ impl SessionStore for PostgresSessionStore {
 mod tests {
     use super::*;
 
-    async fn create_test_store() -> Result<PostgresSessionStore> {
-        let database_url = std::env::var("TEST_DATABASE_URL").unwrap_or_else(|_| {
-            "postgres://postgres:postgres@localhost:5432/lunaroute_test".to_string()
-        });
-
-        PostgresSessionStore::new(&database_url).await
-    }
-
     #[tokio::test]
-    #[ignore] // Requires PostgreSQL instance (TimescaleDB extension optional)
-    async fn test_create_store() {
-        let store = create_test_store().await;
-        assert!(store.is_ok());
-    }
-
-    #[tokio::test]
-    #[ignore] // Requires PostgreSQL instance (TimescaleDB extension optional)
-    async fn test_write_started_event() {
-        let store = create_test_store().await.unwrap();
-        let tenant_id = TenantId::new();
-
-        let event = serde_json::json!({
-            "type": "started",
-            "session_id": "test-session-1",
-            "request_id": "req-1",
-            "timestamp": "2024-01-01T00:00:00Z",
-            "model_requested": "gpt-4",
-            "provider": "openai",
-            "listener": "openai",
-            "is_streaming": false,
-            "client_ip": null,
-            "user_agent": null,
-            "api_version": null,
-            "request_headers": {},
-            "session_tags": []
-        });
-
-        let result = store.write_event(Some(tenant_id), event).await;
-        assert!(result.is_ok());
-
-        // Cleanup
-        sqlx::query("DELETE FROM sessions WHERE tenant_id = $1")
-            .bind(tenant_id.as_uuid())
-            .execute(&*store.pool)
-            .await
-            .ok();
-    }
-
-    #[tokio::test]
-    #[ignore] // Requires PostgreSQL instance (TimescaleDB extension optional)
-    async fn test_get_session() {
-        let store = create_test_store().await.unwrap();
-        let tenant_id = TenantId::new();
-        let session_id = "test-session-get";
-
-        // Insert a session
-        let event = serde_json::json!({
-            "type": "started",
-            "session_id": session_id,
-            "request_id": "req-1",
-            "timestamp": "2024-01-01T00:00:00Z",
-            "model_requested": "gpt-4",
-            "provider": "openai",
-            "listener": "openai",
-            "is_streaming": false,
-            "client_ip": null,
-            "user_agent": null,
-            "api_version": null,
-            "request_headers": {},
-            "session_tags": []
-        });
-
-        store.write_event(Some(tenant_id), event).await.unwrap();
-
-        // Get the session
-        let result = store.get_session(Some(tenant_id), session_id).await;
-        assert!(result.is_ok());
-
-        let session = result.unwrap();
-        assert_eq!(session["session_id"], session_id);
-
-        // Cleanup
-        sqlx::query("DELETE FROM sessions WHERE tenant_id = $1")
-            .bind(tenant_id.as_uuid())
-            .execute(&*store.pool)
-            .await
-            .ok();
-    }
-
-    #[tokio::test]
-    #[ignore] // Requires PostgreSQL instance (TimescaleDB extension optional)
-    async fn test_requires_tenant_id() {
-        let store = create_test_store().await.unwrap();
-
-        // write_event without tenant_id should fail
-        let event = serde_json::json!({"type": "test"});
-        let result = store.write_event(None, event).await;
-        assert!(matches!(result, Err(Error::TenantRequired(_))));
-
-        // get_session without tenant_id should fail
-        let result = store.get_session(None, "session-id").await;
+    async fn missing_tenant_is_rejected_before_event_decoding() {
+        let pool = PgPoolOptions::new().connect_lazy_with(Default::default());
+        let store = PostgresSessionStore::from_pool(pool);
+        let result = store
+            .write_event(None, serde_json::json!({"type": "unknown"}))
+            .await;
         assert!(matches!(result, Err(Error::TenantRequired(_))));
     }
 }

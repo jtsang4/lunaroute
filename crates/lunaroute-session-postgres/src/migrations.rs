@@ -244,6 +244,16 @@ pub const MIGRATIONS: &[Migration] = &[
 /// Creates a `schema_migrations` table to track which migrations have been applied,
 /// then runs any migrations that haven't been applied yet.
 pub async fn run_migrations(pool: &PgPool, timescale_available: bool) -> Result<()> {
+    // Serialize concurrent startup and commit the DDL together with its versions.
+    let mut tx = pool
+        .begin()
+        .await
+        .map_err(|e| Error::Database(e.to_string()))?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('lunaroute.session_migrations'))")
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| Error::Database(e.to_string()))?;
+
     // Create schema_migrations table if it doesn't exist
     sqlx::query(
         r#"
@@ -254,13 +264,13 @@ pub async fn run_migrations(pool: &PgPool, timescale_available: bool) -> Result<
         )
         "#,
     )
-    .execute(pool)
+    .execute(&mut *tx)
     .await
     .map_err(|e| Error::Database(format!("Failed to create schema_migrations table: {}", e)))?;
 
     // Get list of applied migrations
     let applied_versions: Vec<i32> = sqlx::query_scalar("SELECT version FROM schema_migrations")
-        .fetch_all(pool)
+        .fetch_all(&mut *tx)
         .await
         .map_err(|e| Error::Database(format!("Failed to fetch applied migrations: {}", e)))?;
 
@@ -286,8 +296,8 @@ pub async fn run_migrations(pool: &PgPool, timescale_available: bool) -> Result<
         );
 
         // Execute the migration
-        sqlx::query(migration.up_sql)
-            .execute(pool)
+        sqlx::raw_sql(migration.up_sql)
+            .execute(&mut *tx)
             .await
             .map_err(|e| {
                 Error::Database(format!(
@@ -303,7 +313,7 @@ pub async fn run_migrations(pool: &PgPool, timescale_available: bool) -> Result<
         )
         .bind(migration.version)
         .bind(migration.description)
-        .execute(pool)
+        .execute(&mut *tx)
         .await
         .map_err(|e| {
             Error::Database(format!(
@@ -317,6 +327,10 @@ pub async fn run_migrations(pool: &PgPool, timescale_available: bool) -> Result<
             migration.version, migration.description
         );
     }
+
+    tx.commit()
+        .await
+        .map_err(|e| Error::Database(e.to_string()))?;
 
     // After all table migrations, apply TimescaleDB hypertable conversions
     if timescale_available {

@@ -21,7 +21,7 @@ fi
 
 # Run tests
 echo "Running tests..."
-if ! cargo test --workspace --all-features; then
+if ! make test; then
     echo "❌ Tests failed. Fix the tests and try again."
     exit 1
 fi

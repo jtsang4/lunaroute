@@ -31,6 +31,5 @@ tracing = { workspace = true }
 chrono = { workspace = true }
 uuid = { workspace = true }
 
-[dev-dependencies]
-tempfile = { workspace = true }
-tokio-test = "0.4"
+[features]
+postgres-tests = []

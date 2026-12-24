@@ -1,11 +1,12 @@
-.PHONY: help build check test fmt lint clean run install-hooks
+.PHONY: help build check test test-postgres fmt lint clean run install-hooks
 
 # Default target
 help:
 	@echo "LunaRoute Development Commands:"
 	@echo "  make build         - Build all crates in release mode"
 	@echo "  make check         - Check all crates for errors"
-	@echo "  make test          - Run all tests"
+	@echo "  make test          - Run local tests with all production features"
+	@echo "  make test-postgres - Run isolated PostgreSQL tests with TEST_DATABASE_URL"
 	@echo "  make fmt           - Format code with rustfmt"
 	@echo "  make lint          - Run clippy lints"
 	@echo "  make clean         - Clean build artifacts"
@@ -20,9 +21,13 @@ build:
 check:
 	cargo check --workspace --all-features
 
-# Run all tests
+# Exercise the production features without requiring a database service.
 test:
-	cargo test --workspace --all-features
+	cargo test --workspace --features lunaroute-server/postgres,lunaroute-session/postgres-writer,lunaroute-session/metrics,lunaroute-session/sqlite-writer
+
+test-postgres:
+	@DATABASE_URL="$${TEST_DATABASE_URL:?Set TEST_DATABASE_URL to a disposable PostgreSQL instance}" \
+	  cargo test -p lunaroute-config-postgres -p lunaroute-session-postgres --features postgres-tests -- --test-threads=4
 
 # Format code
 fmt:

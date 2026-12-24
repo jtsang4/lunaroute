@@ -351,36 +351,71 @@ impl ConfigStore for PostgresConfigStore {
 mod tests {
     use super::*;
 
-    async fn create_test_store() -> Result<PostgresConfigStore> {
-        // Use a test database URL from environment or default
-        let database_url = std::env::var("TEST_DATABASE_URL").unwrap_or_else(|_| {
-            "postgres://postgres:postgres@localhost:5432/lunaroute_test".to_string()
-        });
-
-        PostgresConfigStore::new(&database_url).await
+    fn offline_store() -> PostgresConfigStore {
+        let pool = sqlx::postgres::PgPoolOptions::new().connect_lazy_with(Default::default());
+        PostgresConfigStore::from_pool(pool)
     }
 
     #[tokio::test]
-    #[ignore] // Requires PostgreSQL instance
-    async fn test_create_store() {
-        let store = create_test_store().await;
-        assert!(store.is_ok());
+    async fn test_validate_config() {
+        let store = offline_store();
+
+        // Valid config (object)
+        let valid_config = serde_json::json!({"name": "test"});
+        assert!(store.validate_config(&valid_config).await.is_ok());
+
+        // Invalid config (not an object)
+        let invalid_config = serde_json::json!("string");
+        assert!(matches!(
+            store.validate_config(&invalid_config).await,
+            Err(Error::ConfigValidation(_))
+        ));
     }
 
     #[tokio::test]
-    #[ignore] // Requires PostgreSQL instance
-    async fn test_get_config_not_found() {
-        let store = create_test_store().await.unwrap();
+    async fn test_requires_tenant_id() {
+        let store = offline_store();
+
+        // get_config without tenant_id should fail
+        let result = store.get_config(None).await;
+        assert!(matches!(result, Err(Error::TenantRequired(_))));
+
+        // update_config without tenant_id should fail
+        let config = serde_json::json!({"name": "test"});
+        let result = store.update_config(None, config).await;
+        assert!(matches!(result, Err(Error::TenantRequired(_))));
+    }
+}
+
+#[cfg(all(test, feature = "postgres-tests"))]
+mod database_tests {
+    use super::*;
+    use sqlx::ConnectOptions;
+
+    async fn create_test_store(pool: &PgPool) -> PostgresConfigStore {
+        PostgresConfigStore::new(pool.connect_options().to_url_lossy().as_str())
+            .await
+            .unwrap()
+    }
+
+    #[sqlx::test]
+    async fn test_create_store(pool: PgPool) {
+        let store = create_test_store(&pool).await;
+        assert!(store.list_tenants().await.unwrap().is_empty());
+    }
+
+    #[sqlx::test]
+    async fn test_get_config_not_found(pool: PgPool) {
+        let store = create_test_store(&pool).await;
         let tenant_id = TenantId::new();
 
         let result = store.get_config(Some(tenant_id)).await;
         assert!(matches!(result, Err(Error::ConfigNotFound)));
     }
 
-    #[tokio::test]
-    #[ignore] // Requires PostgreSQL instance
-    async fn test_update_and_get_config() {
-        let store = create_test_store().await.unwrap();
+    #[sqlx::test]
+    async fn test_update_and_get_config(pool: PgPool) {
+        let store = create_test_store(&pool).await;
         let tenant_id = TenantId::new();
 
         let config = serde_json::json!({
@@ -404,10 +439,9 @@ mod tests {
         store.delete_config(tenant_id).await.unwrap();
     }
 
-    #[tokio::test]
-    #[ignore] // Requires PostgreSQL instance
-    async fn test_list_tenants() {
-        let store = create_test_store().await.unwrap();
+    #[sqlx::test]
+    async fn test_list_tenants(pool: PgPool) {
+        let store = create_test_store(&pool).await;
         let tenant_id1 = TenantId::new();
         let tenant_id2 = TenantId::new();
 
@@ -435,10 +469,9 @@ mod tests {
         store.delete_config(tenant_id2).await.unwrap();
     }
 
-    #[tokio::test]
-    #[ignore] // Requires PostgreSQL instance
-    async fn test_delete_config() {
-        let store = create_test_store().await.unwrap();
+    #[sqlx::test]
+    async fn test_delete_config(pool: PgPool) {
+        let store = create_test_store(&pool).await;
         let tenant_id = TenantId::new();
 
         let config = serde_json::json!({"name": "test"});
@@ -454,27 +487,9 @@ mod tests {
         assert!(matches!(result, Err(Error::ConfigNotFound)));
     }
 
-    #[tokio::test]
-    #[ignore] // Requires PostgreSQL instance
-    async fn test_validate_config() {
-        let store = create_test_store().await.unwrap();
-
-        // Valid config (object)
-        let valid_config = serde_json::json!({"name": "test"});
-        assert!(store.validate_config(&valid_config).await.is_ok());
-
-        // Invalid config (not an object)
-        let invalid_config = serde_json::json!("string");
-        assert!(matches!(
-            store.validate_config(&invalid_config).await,
-            Err(Error::ConfigValidation(_))
-        ));
-    }
-
-    #[tokio::test]
-    #[ignore] // Requires PostgreSQL instance
-    async fn test_config_versioning() {
-        let store = create_test_store().await.unwrap();
+    #[sqlx::test]
+    async fn test_config_versioning(pool: PgPool) {
+        let store = create_test_store(&pool).await;
         let tenant_id = TenantId::new();
 
         let config1 = serde_json::json!({"version": 1});
@@ -492,24 +507,16 @@ mod tests {
         // Verify latest config
         let retrieved = store.get_config(Some(tenant_id)).await.unwrap();
         assert_eq!(retrieved, config2);
+        let versions: Vec<i32> = sqlx::query_scalar(
+            "SELECT version FROM tenant_config_history WHERE tenant_id = $1 ORDER BY version",
+        )
+        .bind(tenant_id.as_uuid())
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(versions, [1, 2]);
 
         // Cleanup
         store.delete_config(tenant_id).await.unwrap();
-    }
-
-    #[tokio::test]
-    #[ignore] // Requires PostgreSQL instance
-    async fn test_requires_tenant_id() {
-        // This test doesn't require PostgreSQL
-        let store = create_test_store().await.unwrap();
-
-        // get_config without tenant_id should fail
-        let result = store.get_config(None).await;
-        assert!(matches!(result, Err(Error::TenantRequired(_))));
-
-        // update_config without tenant_id should fail
-        let config = serde_json::json!({"name": "test"});
-        let result = store.update_config(None, config).await;
-        assert!(matches!(result, Err(Error::TenantRequired(_))));
     }
 }

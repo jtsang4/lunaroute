@@ -33,9 +33,9 @@ uuid = { workspace = true }
 # Metrics
 prometheus = { workspace = true }
 
-[dev-dependencies]
-tempfile = { workspace = true }
-tokio-test = "0.4"
-serial_test = { workspace = true }
-testcontainers = "0.27"
-testcontainers-modules = { version = "0.15", features = ["postgres"] }
+[features]
+postgres-tests = []
+
+[[test]]
+name = "integration_tests"
+required-features = ["postgres-tests"]

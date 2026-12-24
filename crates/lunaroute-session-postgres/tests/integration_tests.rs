@@ -1,7 +1,4 @@
-//! Integration tests for PostgresSessionStore using testcontainers
-//!
-//! These tests spin up real PostgreSQL instances using Docker to test
-//! the full integration with the database.
+//! Each test runs the store's own migrations in a fresh SQLx-managed PostgreSQL database.
 
 use lunaroute_core::{
     Error,
@@ -13,93 +10,51 @@ use lunaroute_core::{
     tenant::TenantId,
 };
 use lunaroute_session_postgres::{PostgresSessionStore, PostgresSessionStoreConfig};
-use std::{collections::HashMap, time::Duration};
-use testcontainers::{ContainerAsync, ImageExt, runners::AsyncRunner};
-use testcontainers_modules::postgres::Postgres;
+use sqlx::{ConnectOptions, PgPool};
+use std::collections::HashMap;
 
-/// Helper to create a test PostgreSQL container and store
-async fn create_test_store() -> (ContainerAsync<Postgres>, PostgresSessionStore) {
-    let container = Postgres::default()
-        .with_tag("17-alpine")
-        .start()
+async fn create_test_store(pool: &PgPool) -> PostgresSessionStore {
+    PostgresSessionStore::new(pool.connect_options().to_url_lossy().as_str())
         .await
-        .expect("Failed to start PostgreSQL container");
-
-    let host_port = container
-        .get_host_port_ipv4(5432)
-        .await
-        .expect("Failed to get container port");
-
-    let database_url = format!(
-        "postgres://postgres:postgres@127.0.0.1:{}/postgres",
-        host_port
-    );
-
-    // Wait a moment for PostgreSQL to be ready
-    tokio::time::sleep(Duration::from_secs(2)).await;
-
-    let store = PostgresSessionStore::new(&database_url)
-        .await
-        .expect("Failed to create PostgreSQL session store");
-
-    (container, store)
+        .unwrap()
 }
 
-/// Helper to create a test store with custom configuration
-async fn create_test_store_with_config(
-    config: PostgresSessionStoreConfig,
-) -> (ContainerAsync<Postgres>, PostgresSessionStore) {
-    let container = Postgres::default()
-        .with_tag("17-alpine")
-        .start()
-        .await
-        .expect("Failed to start PostgreSQL container");
+#[sqlx::test]
+async fn test_create_store_and_connect(pool: PgPool) {
+    let store = create_test_store(&pool).await;
 
-    let host_port = container
-        .get_host_port_ipv4(5432)
-        .await
-        .expect("Failed to get container port");
-
-    let database_url = format!(
-        "postgres://postgres:postgres@127.0.0.1:{}/postgres",
-        host_port
-    );
-
-    // Wait a moment for PostgreSQL to be ready
-    tokio::time::sleep(Duration::from_secs(2)).await;
-
-    let store = PostgresSessionStore::with_config(&database_url, config)
-        .await
-        .expect("Failed to create PostgreSQL session store");
-
-    (container, store)
-}
-
-#[tokio::test]
-#[ignore] // Requires Docker with proper networking configuration
-async fn test_create_store_and_connect() {
-    let (_container, store) = create_test_store().await;
-
-    // Verify the store was created successfully
     assert!(store.pool().size() > 0);
+    let version = lunaroute_session_postgres::get_current_version(store.pool())
+        .await
+        .unwrap();
+    assert_eq!(
+        version,
+        Some(
+            lunaroute_session_postgres::MIGRATIONS
+                .last()
+                .unwrap()
+                .version
+        )
+    );
 }
 
-#[tokio::test]
-#[ignore] // Requires Docker with proper networking configuration
-async fn test_create_store_with_custom_config() {
+#[sqlx::test]
+async fn test_create_store_with_custom_config(pool: PgPool) {
     let config = PostgresSessionStoreConfig::default()
         .with_max_connections(10)
         .with_min_connections(2);
 
-    let (_container, _store) = create_test_store_with_config(config).await;
-
-    // If we get here, the store was created successfully with custom config
+    let store =
+        PostgresSessionStore::with_config(pool.connect_options().to_url_lossy().as_str(), config)
+            .await
+            .unwrap();
+    assert_eq!(store.pool().options().get_max_connections(), 10);
+    assert_eq!(store.pool().options().get_min_connections(), 2);
 }
 
-#[tokio::test]
-#[ignore] // Requires Docker with proper networking configuration
-async fn test_write_started_event() {
-    let (_container, store) = create_test_store().await;
+#[sqlx::test]
+async fn test_write_started_event(pool: PgPool) {
+    let store = create_test_store(&pool).await;
     let tenant_id = TenantId::new();
 
     let event = SessionEvent::Started {
@@ -130,10 +85,9 @@ async fn test_write_started_event() {
     );
 }
 
-#[tokio::test]
-#[ignore] // Requires Docker with proper networking configuration
-async fn test_write_and_retrieve_session() {
-    let (_container, store) = create_test_store().await;
+#[sqlx::test]
+async fn test_write_and_retrieve_session(pool: PgPool) {
+    let store = create_test_store(&pool).await;
     let tenant_id = TenantId::new();
     let session_id = "test-session-retrieve";
 
@@ -175,10 +129,9 @@ async fn test_write_and_retrieve_session() {
     assert_eq!(session["client_ip"], "192.168.1.1");
 }
 
-#[tokio::test]
-#[ignore] // Requires Docker with proper networking configuration
-async fn test_complete_session_workflow() {
-    let (_container, store) = create_test_store().await;
+#[sqlx::test]
+async fn test_complete_session_workflow(pool: PgPool) {
+    let store = create_test_store(&pool).await;
     let tenant_id = TenantId::new();
     let session_id = "test-complete-workflow";
 
@@ -251,6 +204,13 @@ async fn test_complete_session_workflow() {
         .await
         .unwrap();
 
+    let recorded = store
+        .get_session(Some(tenant_id), session_id)
+        .await
+        .unwrap();
+    assert_eq!(recorded["input_tokens"], 5);
+    assert_eq!(recorded["total_tokens"], 15);
+
     // 3. Completed event
     let completed_event = SessionEvent::Completed {
         session_id: session_id.to_string(),
@@ -321,10 +281,9 @@ async fn test_complete_session_workflow() {
     assert!(session["completed_at"].as_str().is_some());
 }
 
-#[tokio::test]
-#[ignore] // Requires Docker with proper networking configuration
-async fn test_streaming_session_workflow() {
-    let (_container, store) = create_test_store().await;
+#[sqlx::test]
+async fn test_streaming_session_workflow(pool: PgPool) {
+    let store = create_test_store(&pool).await;
     let tenant_id = TenantId::new();
     let session_id = "test-streaming-workflow";
 
@@ -444,12 +403,18 @@ async fn test_streaming_session_workflow() {
 
     assert_eq!(session["session_id"], session_id);
     assert_eq!(session["is_streaming"], true);
+    assert_eq!(session["input_tokens"], 10);
+    assert_eq!(session["output_tokens"], 50);
+    assert_eq!(session["total_tokens"], 60);
+    let metrics: (String,i64,i32) = sqlx::query_as(
+        "SELECT request_id, time_to_first_token_ms, total_chunks FROM stream_metrics WHERE tenant_id = $1"
+    ).bind(tenant_id.as_uuid()).fetch_one(&pool).await.unwrap();
+    assert_eq!(metrics, ("req-1".into(), 50, 25));
 }
 
-#[tokio::test]
-#[ignore] // Requires Docker with proper networking configuration
-async fn test_tool_call_recording() {
-    let (_container, store) = create_test_store().await;
+#[sqlx::test]
+async fn test_tool_call_recording(pool: PgPool) {
+    let store = create_test_store(&pool).await;
     let tenant_id = TenantId::new();
     let session_id = "test-tool-calls";
 
@@ -548,7 +513,18 @@ async fn test_tool_call_recording() {
         .await
         .unwrap();
 
-    // Verify session was created
+    let calls: Vec<(String,String,String,bool)> = sqlx::query_as(
+        "SELECT request_id, tool_call_id, tool_arguments, success FROM tool_call_executions WHERE tenant_id = $1"
+    ).bind(tenant_id.as_uuid()).fetch_all(&pool).await.unwrap();
+    assert_eq!(
+        calls,
+        [(
+            "req-1".into(),
+            "call_123".into(),
+            r#"{"location": "San Francisco"}"#.into(),
+            true
+        )]
+    );
     let session = store
         .get_session(Some(tenant_id), session_id)
         .await
@@ -557,10 +533,9 @@ async fn test_tool_call_recording() {
     assert_eq!(session["session_id"], session_id);
 }
 
-#[tokio::test]
-#[ignore] // Requires Docker with proper networking configuration
-async fn test_tenant_isolation() {
-    let (_container, store) = create_test_store().await;
+#[sqlx::test]
+async fn test_tenant_isolation(pool: PgPool) {
+    let store = create_test_store(&pool).await;
     let tenant_a = TenantId::new();
     let tenant_b = TenantId::new();
     let session_id = "shared-session-id";
@@ -624,10 +599,9 @@ async fn test_tenant_isolation() {
     assert_eq!(session_b["client_ip"], "10.0.0.2");
 }
 
-#[tokio::test]
-#[ignore] // Requires Docker with proper networking configuration
-async fn test_requires_tenant_id() {
-    let (_container, store) = create_test_store().await;
+#[sqlx::test]
+async fn test_requires_tenant_id(pool: PgPool) {
+    let store = create_test_store(&pool).await;
 
     let event = SessionEvent::Started {
         session_id: "test".to_string(),
@@ -665,10 +639,9 @@ async fn test_requires_tenant_id() {
     assert!(matches!(result, Err(Error::TenantRequired(_))));
 }
 
-#[tokio::test]
-#[ignore] // Requires Docker with proper networking configuration
-async fn test_search_sessions() {
-    let (_container, store) = create_test_store().await;
+#[sqlx::test]
+async fn test_search_sessions(pool: PgPool) {
+    let store = create_test_store(&pool).await;
     let tenant_id = TenantId::new();
 
     // Create multiple sessions
@@ -704,13 +677,12 @@ async fn test_search_sessions() {
 
     // Verify we got results
     let items = results["items"].as_array().unwrap();
-    assert!(items.len() >= 3, "Expected at least 3 sessions");
+    assert_eq!(items.len(), 3);
 }
 
-#[tokio::test]
-#[ignore] // Requires Docker with proper networking configuration
-async fn test_list_sessions_pagination() {
-    let (_container, store) = create_test_store().await;
+#[sqlx::test]
+async fn test_list_sessions_pagination(pool: PgPool) {
+    let store = create_test_store(&pool).await;
     let tenant_id = TenantId::new();
 
     // Create 5 sessions
@@ -751,10 +723,9 @@ async fn test_list_sessions_pagination() {
     assert_eq!(page3.len(), 1);
 }
 
-#[tokio::test]
-#[ignore] // Requires Docker with proper networking configuration
-async fn test_session_not_found() {
-    let (_container, store) = create_test_store().await;
+#[sqlx::test]
+async fn test_session_not_found(pool: PgPool) {
+    let store = create_test_store(&pool).await;
     let tenant_id = TenantId::new();
 
     let result = store
@@ -764,20 +735,18 @@ async fn test_session_not_found() {
     assert!(matches!(result, Err(Error::SessionNotFound(_))));
 }
 
-#[tokio::test]
-#[ignore] // Requires Docker with proper networking configuration
-async fn test_flush() {
-    let (_container, store) = create_test_store().await;
+#[sqlx::test]
+async fn test_flush(pool: PgPool) {
+    let store = create_test_store(&pool).await;
 
     // Flush should succeed (even though it's a no-op for PostgreSQL)
     let result = store.flush().await;
     assert!(result.is_ok());
 }
 
-#[tokio::test]
-#[ignore] // Requires Docker with proper networking configuration
-async fn test_concurrent_writes() {
-    let (_container, store) = create_test_store().await;
+#[sqlx::test]
+async fn test_concurrent_writes(pool: PgPool) {
+    let store = create_test_store(&pool).await;
     let tenant_id = TenantId::new();
 
     // Create multiple concurrent write tasks
@@ -820,8 +789,100 @@ async fn test_concurrent_writes() {
 
     // Verify all sessions were written
     let sessions = store.list_sessions(Some(tenant_id), 20, 0).await.unwrap();
-    assert!(
-        sessions.len() >= 10,
-        "Expected at least 10 sessions from concurrent writes"
+    assert_eq!(sessions.len(), 10);
+}
+
+#[sqlx::test]
+async fn concurrent_initialization_applies_each_migration_once(pool: PgPool) {
+    let (a, b) = tokio::join!(create_test_store(&pool), create_test_store(&pool));
+    let versions: Vec<i32> =
+        sqlx::query_scalar("SELECT version FROM schema_migrations ORDER BY version")
+            .fetch_all(a.pool())
+            .await
+            .unwrap();
+    let expected: Vec<i32> = lunaroute_session_postgres::MIGRATIONS
+        .iter()
+        .map(|m| m.version)
+        .collect();
+    assert_eq!(versions, expected);
+    assert_eq!(
+        lunaroute_session_postgres::get_current_version(b.pool())
+            .await
+            .unwrap(),
+        versions.last().copied()
     );
+}
+
+#[sqlx::test]
+async fn legacy_started_event_round_trips_with_ipv6(pool: PgPool) {
+    let store = create_test_store(&pool).await;
+    let tenant = TenantId::new();
+    let event = serde_json::json!({
+        "type":"started","session_id":"legacy","request_id":"req-1",
+        "timestamp":"2024-01-01T00:00:00Z","model_requested":"gpt-4",
+        "provider":"openai","listener":"openai","is_streaming":false,
+        "client_ip":"2001:db8::2"
+    });
+    store.write_event(Some(tenant), event).await.unwrap();
+    let session = store.get_session(Some(tenant), "legacy").await.unwrap();
+    assert_eq!(session["client_ip"], "2001:db8::2");
+    let listed = store.list_sessions(Some(tenant), 10, 0).await.unwrap();
+    assert_eq!(listed[0]["client_ip"], session["client_ip"]);
+    let found = store
+        .search(Some(tenant), serde_json::json!({}))
+        .await
+        .unwrap();
+    assert_eq!(found["items"][0]["client_ip"], session["client_ip"]);
+}
+
+#[sqlx::test]
+async fn late_stats_only_update_the_matching_request(pool: PgPool) {
+    let store = create_test_store(&pool).await;
+    let tenant = TenantId::new();
+    for (request_id, timestamp) in [
+        ("earlier", "2024-01-01T00:00:00Z"),
+        ("later", "2024-01-01T00:01:00Z"),
+    ] {
+        store
+            .write_event(
+                Some(tenant),
+                serde_json::json!({
+                    "type":"started","session_id":"conversation","request_id":request_id,
+                    "timestamp":timestamp,"model_requested":"gpt-4","provider":"openai",
+                    "listener":"openai","is_streaming":true
+                }),
+            )
+            .await
+            .unwrap();
+    }
+    let update = SessionEvent::StatsUpdated {
+        session_id: "conversation".into(),
+        request_id: "earlier".into(),
+        timestamp: chrono::Utc::now(),
+        token_updates: Some(TokenTotals {
+            total_input: 12,
+            total_output: 3,
+            grand_total: 15,
+            ..Default::default()
+        }),
+        tool_call_updates: None,
+        model_used: Some("gpt-4".into()),
+        response_size_bytes: 42,
+        content_blocks: 1,
+        has_refusal: false,
+        user_agent: None,
+    };
+    store
+        .write_event(Some(tenant), serde_json::to_value(update).unwrap())
+        .await
+        .unwrap();
+    let latest = store
+        .get_session(Some(tenant), "conversation")
+        .await
+        .unwrap();
+    assert_eq!(latest["request_id"], "later");
+    assert_eq!(latest["total_tokens"], 0);
+    let requests = store.list_sessions(Some(tenant), 10, 0).await.unwrap();
+    assert_eq!(requests[1]["request_id"], "earlier");
+    assert_eq!(requests[1]["total_tokens"], 15);
 }
