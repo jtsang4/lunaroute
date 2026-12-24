@@ -10,6 +10,7 @@ use axum::extract::Request;
 use axum::http::{HeaderMap, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
+use lunaroute_egress::openai::OpenAITarget;
 use lunaroute_routing::PathClassifier;
 use reqwest::Client;
 use std::sync::Arc;
@@ -20,7 +21,7 @@ use crate::ProviderType;
 /// Bypass proxy error
 #[derive(Debug, thiserror::Error)]
 pub enum BypassError {
-    #[error("HTTP request failed: {0}")]
+    #[error("Upstream HTTP request failed")]
     RequestFailed(#[from] reqwest::Error),
 
     #[error("Invalid header name: {0}")]
@@ -65,7 +66,7 @@ impl IntoResponse for BypassError {
 }
 
 /// Configuration for a bypass provider (simplified provider info)
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct BypassProvider {
     /// Base URL of the provider (e.g., "https://api.openai.com/v1")
     pub base_url: String,
@@ -114,8 +115,8 @@ pub fn with_bypass(
     provider: Option<Arc<BypassProvider>>,
     classifier: Arc<PathClassifier>,
 ) -> Router {
+    let router = router.layer(middleware::from_fn(validate_route));
     if !classifier.is_bypass_enabled() || provider.is_none() {
-        // Bypass disabled, return router as-is
         return router;
     }
 
@@ -140,7 +141,7 @@ pub fn with_auto_bypass(
     classifier: Arc<PathClassifier>,
 ) -> Router {
     if !classifier.is_bypass_enabled() || (openai.is_none() && anthropic.is_none()) {
-        return router;
+        return router.layer(middleware::from_fn(validate_route));
     }
 
     router
@@ -151,21 +152,23 @@ pub fn with_auto_bypass(
             let classifier = classifier.clone();
             async move {
                 let path = req.uri().path();
-                // Validate provider-specific credentials before forwarding native requests too.
-                let from_headers = match header_provider(req.headers()) {
-                    Ok(provider) => provider,
+                let destination = match classify(path, req.headers()) {
+                    Ok(destination) => destination,
                     Err(error) => return error.into_response(),
                 };
-                let from_path = path_provider(path);
-                if matches!((from_path, from_headers), (Some(a), Some(b)) if a != b) {
-                    return BypassError::ConflictingProvider.into_response();
-                }
+                // Anthropic shares /v1/models. All other Responses and model-list
+                // requests must reach the native handler, including Upgrade.
                 let models =
                     path == "/v1/models" && matches!(*req.method(), Method::GET | Method::HEAD);
-                if classifier.should_bypass(path) || models {
-                    match auto_bypass_request(openai, anthropic, req, from_path.or(from_headers))
-                        .await
-                    {
+                if models && destination.is_none() && openai.is_some() && anthropic.is_some() {
+                    return BypassError::AmbiguousProvider.into_response();
+                }
+                if classifier.should_bypass(path)
+                    || (models
+                        && (destination == Some(ProviderType::Anthropic)
+                            || (destination.is_none() && openai.is_none())))
+                {
+                    match auto_bypass_request(openai, anthropic, req, destination).await {
                         Ok(response) => response,
                         Err(error) => error.into_response(),
                     }
@@ -187,6 +190,10 @@ fn path_provider(path: &str) -> Option<ProviderType> {
         return Some(ProviderType::Anthropic);
     }
     [
+        "/backend-api",
+        "/oauth/token",
+        "/oauth/revoke",
+        "/models",
         "/v1/chat/completions",
         "/v1/completions",
         "/v1/responses",
@@ -208,32 +215,137 @@ fn path_provider(path: &str) -> Option<ProviderType> {
     .then_some(ProviderType::OpenAI)
 }
 
-fn header_provider(headers: &HeaderMap) -> Result<Option<ProviderType>, BypassError> {
+#[derive(Default)]
+struct Credentials {
+    provider: Option<ProviderType>,
+    subscription: bool,
+    api_key: bool,
+}
+
+fn header_provider(headers: &HeaderMap) -> Result<Credentials, BypassError> {
+    for name in ["authorization", "chatgpt-account-id", "x-api-key"] {
+        if headers.get_all(name).iter().count() > 1 {
+            return Err(BypassError::ConflictingProvider);
+        }
+    }
     let mut anthropic = headers.keys().any(|name| {
         name.as_str().starts_with("anthropic-") || name.as_str().starts_with("x-claude-code-")
     }) || headers.contains_key("x-api-key");
-    let mut openai = headers
-        .keys()
-        .any(|name| name.as_str().starts_with("openai-"))
-        || headers.contains_key("chatgpt-account-id");
-    for value in headers.get_all("authorization") {
-        if let Ok(value) = value.to_str()
-            && let Some((scheme, token)) = value.split_once(' ')
+    let mut credentials = Credentials {
+        subscription: headers.contains_key("chatgpt-account-id"),
+        ..Default::default()
+    };
+    if headers
+        .get("x-api-key")
+        .is_some_and(|v| v.as_bytes().starts_with(b"sk-") && !v.as_bytes().starts_with(b"sk-ant-"))
+    {
+        return Err(BypassError::ConflictingProvider);
+    }
+    if let Some(auth) = headers.get("authorization") {
+        let value = auth
+            .to_str()
+            .map_err(|_| BypassError::ConflictingProvider)?
+            .trim();
+        if let Some((scheme, token)) = value.split_once(char::is_whitespace)
             && scheme.eq_ignore_ascii_case("bearer")
         {
+            let token = token.trim();
+            if token.contains([',', ' ', '\t']) {
+                return Err(BypassError::ConflictingProvider);
+            }
             if token.starts_with("sk-ant-") {
                 anthropic = true;
             } else if token.starts_with("sk-") {
-                openai = true;
+                credentials.api_key = true;
+            } else if token.split('.').count() == 3 && token.split('.').all(|s| !s.is_empty()) {
+                // The shape is a routing hint only. The upstream authenticates the JWT.
+                credentials.subscription = true;
             }
         }
     }
-    match (anthropic, openai) {
-        (true, true) => Err(BypassError::ConflictingProvider),
-        (true, false) => Ok(Some(ProviderType::Anthropic)),
-        (false, true) => Ok(Some(ProviderType::OpenAI)),
-        (false, false) => Ok(None),
+    let openai = credentials.api_key
+        || credentials.subscription
+        || headers
+            .keys()
+            .any(|name| name.as_str().starts_with("openai-"));
+    if (anthropic && openai) || (credentials.api_key && credentials.subscription) {
+        return Err(BypassError::ConflictingProvider);
     }
+    credentials.provider = if anthropic {
+        Some(ProviderType::Anthropic)
+    } else if openai {
+        Some(ProviderType::OpenAI)
+    } else {
+        None
+    };
+    Ok(credentials)
+}
+
+fn backend(path: &str) -> bool {
+    path == "/backend-api" || path.starts_with("/backend-api/")
+}
+
+fn short_path(path: &str) -> bool {
+    let path = path
+        .strip_prefix("/v1/")
+        .unwrap_or_else(|| path.trim_start_matches('/'));
+    matches!(path, "responses" | "models") || path.starts_with("responses/")
+}
+
+fn classify(path: &str, headers: &HeaderMap) -> Result<Option<ProviderType>, BypassError> {
+    let credentials = header_provider(headers)?;
+    let protocol = path_provider(path);
+    if matches!((protocol, credentials.provider), (Some(a), Some(b)) if a != b)
+        || (credentials.api_key && (backend(path) || path.starts_with("/oauth/")))
+        || (credentials.subscription && !backend(path) && !short_path(path))
+    {
+        return Err(BypassError::ConflictingProvider);
+    }
+    Ok(protocol.or(credentials.provider))
+}
+
+pub(crate) async fn validate_route(req: Request, next: Next) -> Response {
+    match classify(req.uri().path(), req.headers()) {
+        Ok(_) => next.run(req).await,
+        Err(error) => error.into_response(),
+    }
+}
+
+/// Strip only the matched base path. The suffix includes the untouched raw query.
+pub(crate) fn openai_target<'a>(
+    uri: &'a axum::http::Uri,
+    headers: &HeaderMap,
+    inject: bool,
+) -> Result<(OpenAITarget, &'a str), BypassError> {
+    let path = uri.path();
+    let raw = uri.path_and_query().map_or(path, |value| value.as_str());
+    let credentials = header_provider(headers)?;
+    if credentials.provider == Some(ProviderType::Anthropic) {
+        return Err(BypassError::ConflictingProvider);
+    }
+    if backend(path) {
+        if credentials.api_key {
+            return Err(BypassError::ConflictingProvider);
+        }
+        if (path == "/backend-api/codex" || path.starts_with("/backend-api/codex/"))
+            && !path.starts_with("/backend-api/codex/analytics-events/")
+        {
+            return Ok((OpenAITarget::Codex, &raw["/backend-api/codex".len()..]));
+        }
+        return Ok((OpenAITarget::ChatGpt, &raw["/backend-api".len()..]));
+    }
+    if matches!(path, "/oauth/token" | "/oauth/revoke") {
+        if credentials.api_key || credentials.subscription {
+            return Err(BypassError::ConflictingProvider);
+        }
+        return Ok((OpenAITarget::OAuth, &raw["/oauth".len()..]));
+    }
+    let target = if credentials.subscription || (inject && !credentials.api_key) {
+        OpenAITarget::Codex
+    } else {
+        OpenAITarget::Api
+    };
+    Ok((target, raw.strip_prefix("/v1").unwrap_or(raw)))
 }
 
 async fn auto_bypass_request(
@@ -331,11 +443,6 @@ async fn bypass_handler_impl(
         }
     };
 
-    debug!(
-        "Bypassing path {} to provider {} (bypass enabled)",
-        path, provider.name
-    );
-
     let path_and_query = req
         .uri()
         .path_and_query()
@@ -378,12 +485,19 @@ pub async fn proxy_request(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, BypassError> {
+    let route = path.split('?').next().unwrap_or(path);
+    let destination = classify(route, &headers)?;
+    if backend(route)
+        || route.starts_with("/oauth/")
+        || header_provider(&headers)?.subscription
+        || matches!(
+            (provider.name.as_str(), destination),
+            ("anthropic", Some(ProviderType::OpenAI)) | ("openai", Some(ProviderType::Anthropic))
+        )
+    {
+        return Err(BypassError::ConflictingProvider);
+    }
     let url = provider.build_url(path);
-
-    debug!(
-        "Bypass proxy: {} {} -> {} (provider: {})",
-        method, path, url, provider.name
-    );
 
     let mut request_headers = forwardable_headers(&headers);
     request_headers.remove("host");
@@ -409,15 +523,15 @@ pub async fn proxy_request(
     }
 
     // Build reqwest request
-    let mut req_builder = provider
-        .client
-        .request(method.clone(), &url)
-        .body(body.to_vec());
+    let mut req_builder = provider.client.request(method, &url).body(body);
 
     req_builder = req_builder.headers(request_headers);
 
     // Send request
-    let response = req_builder.send().await?;
+    let response = req_builder
+        .send()
+        .await
+        .map_err(reqwest::Error::without_url)?;
 
     // Extract status and headers from provider response
     let status = response.status();

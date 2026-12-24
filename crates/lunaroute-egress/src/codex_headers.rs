@@ -1,25 +1,11 @@
-//! Codex-compatible request headers for the `chatgpt.com/backend-api/codex` endpoint.
-//!
-//! When `codex_auth` is enabled, LunaRoute masquerades as the Codex CLI so the
-//! upstream (Cloudflare-fronted) accepts the request. We mirror two headers the
-//! real Codex client sets on every request:
-//!
-//! - `User-Agent`: `codex_cli_rs/{version} ({OS}; {arch}) {terminal_token}`
-//! - `originator`: `codex_cli_rs`
-//!
-//! Format reference:
-//! https://github.com/openai/codex/blob/main/codex-rs/login/src/auth/default_client.rs
-//!
-//! Note: matching these headers alone does NOT defeat Cloudflare's JA3
-//! fingerprinting (see openai/codex#17860). Header matching is defense-in-depth;
-//! the real workaround for Linux is pointing at `api.openai.com` instead.
+//! Default headers for server-side Codex credential injection.
+//! Transparent requests use the original client headers.
 
 /// Originator header value sent by the real Codex CLI.
 pub const CODEX_ORIGINATOR: &str = "codex_cli_rs";
 
 /// Default Codex CLI version used when `LUNAROUTE_CODEX_UA_VERSION` is unset.
-/// Bump periodically to stay plausible; Cloudflare probably doesn't parse it.
-const DEFAULT_CODEX_VERSION: &str = "0.118.0";
+const DEFAULT_CODEX_VERSION: &str = "0.180.0";
 
 /// Build a Codex-compatible `User-Agent` header value.
 ///

@@ -1,363 +1,490 @@
-//! Integration tests for OpenAI Responses API WebSocket ingress.
-//!
-//! Verifies:
-//! 1. A `response.create` frame drives the HTTP pipeline and streams events back.
-//! 2. Session events (Started, RequestRecorded, Completed) are recorded.
-//! 3. Multiple `response.create` frames on one connection run sequentially.
-//! 4. An unsupported event type returns a structured error frame.
-
+//! Native Responses upgrades through the same automatic routing layer as the server.
 mod common;
-
+use axum::{Router, http::HeaderMap};
 use common::InMemorySessionStore;
 use futures::{SinkExt, StreamExt};
-use lunaroute_egress::openai::{OpenAIConfig, OpenAIConnector};
+use lunaroute_core::SessionStore;
+use lunaroute_egress::openai::{CodexUpstreams, OpenAIConfig, OpenAIConnector};
+use lunaroute_ingress::{BypassProvider, with_auto_bypass};
+use lunaroute_routing::PathClassifier;
 use lunaroute_session::SessionEvent;
-use serde_json::json;
-use std::sync::Arc;
-use tokio_tungstenite::tungstenite::Message;
-use wiremock::matchers::{body_partial_json, header, method, path};
-use wiremock::{Mock, MockServer, ResponseTemplate};
+use std::{sync::Arc, time::Duration};
+use tokio::{net::TcpListener, time::timeout};
+use tokio_tungstenite::{
+    accept_hdr_async, connect_async,
+    tungstenite::{
+        Message,
+        client::IntoClientRequest,
+        handshake::server::{Request, Response},
+        protocol::{CloseFrame, frame::coding::CloseCode},
+    },
+};
 
-/// Bind the passthrough router to a random localhost port and return the port.
-/// The task runs `axum::serve` on a `tokio::net::TcpListener`.
-async fn spawn_passthrough(
-    connector: Arc<OpenAIConnector>,
-    store: Arc<InMemorySessionStore>,
-) -> u16 {
+async fn listen() -> TcpListener {
+    TcpListener::bind("127.0.0.1:0").await.unwrap()
+}
+
+async fn serve(app: Router) -> String {
+    let listener = listen().await;
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    format!("http://{addr}")
+}
+
+async fn proxy(upstream: &str, store: Arc<dyn SessionStore>) -> String {
+    let connector = OpenAIConnector::new(
+        OpenAIConfig::new("server-key").with_base_url(format!("{upstream}/v1")),
+    )
+    .await
+    .unwrap()
+    .with_codex_upstreams(CodexUpstreams {
+        chatgpt_base_url: Some(format!("{upstream}/backend-api")),
+        ..Default::default()
+    });
     let app = lunaroute_ingress::openai::passthrough_router(
-        connector,
+        Arc::new(connector),
         None,
         None,
         Some(store),
         15,
-        true,
+        false,
         None,
     );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
-    });
-    // Give the server a beat to start accepting.
-    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    port
+    let provider = Arc::new(BypassProvider::new(
+        upstream.into(),
+        "server-key".into(),
+        "openai".into(),
+        Arc::new(reqwest::Client::new()),
+        1024 * 1024,
+    ));
+    serve(with_auto_bypass(
+        app,
+        Some(provider),
+        None,
+        Arc::new(PathClassifier::new(true)),
+    ))
+    .await
 }
 
-/// Build a minimal Responses API SSE body: created → output_text.delta → completed.
-fn upstream_sse_body() -> String {
-    [
-        r#"{"type":"response.created","response":{"id":"resp_1","model":"gpt-5"}}"#,
-        r#"{"type":"response.output_text.delta","delta":"hi"}"#,
-        r#"{"type":"response.completed","response":{"id":"resp_1","usage":{"input_tokens":5,"output_tokens":1,"total_tokens":6}}}"#,
-    ]
-    .iter()
-    .map(|e| format!("data: {e}\n\n"))
-    .collect::<String>()
+fn client(base: &str, path: &str) -> Request {
+    let mut request = format!("{}{path}?a=%2F&a=+", base.replace("http://", "ws://"))
+        .into_client_request()
+        .unwrap();
+    let headers = request.headers_mut();
+    for (name, value) in [
+        ("authorization", "Bearer abc.subscription.jwt"),
+        ("chatgpt-account-id", "account"),
+        ("user-agent", "codex_cli_rs/0.180.0"),
+        ("originator", "codex_cli_rs"),
+        ("cookie", "private-cookie"),
+        ("session_id", "ws-session"),
+        ("openai-beta", "responses_websockets=2026-02-06"),
+        ("x-codex-turn-state", "turn-in"),
+        ("sec-websocket-protocol", "responses"),
+    ] {
+        headers.insert(name, value.parse().unwrap());
+    }
+    request
 }
 
-/// Build and connect a WebSocket client to the given URL, returning the stream/sink.
-async fn ws_connect(
-    url: &str,
-) -> tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>> {
-    let (ws, _resp) = tokio_tungstenite::connect_async(url).await.unwrap();
-    ws
-}
+const WARMUP: &str = r#"{ "type": "response.create","generate":false,"client_metadata":{"a":1} }"#;
+const WARMED: &str = r#"{"type":"response.completed","response":{"id":"warmup-upstream"}}"#;
+const FIRST: &str = r#"{ "type":"response.create","model":"gpt-test","input":"hello","previous_response_id":"warmup-upstream","client_metadata":{"future":42},"generate":true }"#;
+const SECOND: &str = r#"{"type":"response.create","model":"gpt-test","previous_response_id":"real","input":[{"type":"function_call_output","call_id":"call","output":"ok"}]}"#;
+const DONE: &str = r#"{"type":"response.completed","response":{"id":"real","model":"gpt-actual","usage":{"input_tokens":10,"input_tokens_details":{"cached_tokens":4},"output_tokens":7,"output_tokens_details":{"reasoning_tokens":2}},"output":[{"type":"function_call","call_id":"call","name":"exec","arguments":"{}"},{"type":"custom_tool_call","call_id":"c2","name":"patch","input":"sample"},{"type":"local_shell_call","id":"c3","action":{"command":["pwd"]}}]}}"#;
+const END: &str =
+    r#"{"type":"response.completed","response":{"usage":{"input_tokens":2,"output_tokens":3}}}"#;
 
-#[tokio::test]
-async fn ws_response_create_streams_events_and_records_session() {
-    let mock_server = MockServer::start().await;
-
-    // The mock requires content-type: application/json and stream=true in the upstream
-    // POST, which proves that the WS bridge injects these regardless of what the client
-    // sends (the client deliberately sends stream=false below).
-    Mock::given(method("POST"))
-        .and(path("/responses"))
-        .and(header("content-type", "application/json"))
-        .and(body_partial_json(serde_json::json!({"stream": true})))
-        .respond_with(ResponseTemplate::new(200).set_body_string(upstream_sse_body()))
-        .expect(1)
-        .mount(&mock_server)
-        .await;
-
-    let store = Arc::new(InMemorySessionStore::new());
-
-    let config = OpenAIConfig {
-        api_key: "test-api-key".to_string(),
-        base_url: mock_server.uri(),
-        organization: None,
-        client_config: Default::default(),
-        custom_headers: None,
-        request_body_config: None,
-        response_body_config: None,
-        codex_auth: None,
-        switch_notification_message: None,
-    };
-    let connector = Arc::new(OpenAIConnector::new(config).await.unwrap());
-
-    let port = spawn_passthrough(connector, store.clone()).await;
-    let url = format!("ws://127.0.0.1:{port}/v1/responses");
-    let mut ws = ws_connect(&url).await;
-
-    // Send a response.create frame with stream=false — the WS bridge must overwrite
-    // this to stream=true before forwarding to the upstream.
-    let create = json!({
-        "type": "response.create",
-        "response": {
-            "model": "gpt-5",
-            "input": "hello",
-            "stream": false
-        }
-    });
-    ws.send(Message::Text(create.to_string().into()))
+async fn exercise(path: &str, store: Arc<dyn SessionStore>) {
+    let listener = listen().await;
+    let base = proxy(&format!("http://{}", listener.local_addr().unwrap()), store).await;
+    let req = client(&base, path);
+    let expected = req.headers().clone();
+    let upstream = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        #[expect(
+            clippy::result_large_err,
+            reason = "tungstenite fixes the handshake error type"
+        )]
+        let mut ws = accept_hdr_async(tcp, move |req: &Request, mut res: Response| {
+            assert_eq!(req.uri(), "/backend-api/codex/responses?a=%2F&a=+");
+            for (key, value) in expected.iter().filter(|(key, _)| *key != "host") {
+                assert_eq!(req.headers()[key], *value, "{key}");
+            }
+            for (name, value) in [
+                ("sec-websocket-protocol", "responses"),
+                ("x-codex-turn-state", "turn-out"),
+                ("x-models-etag", "models"),
+                ("x-codex-websocket-max-message-bytes", "1234567"),
+                ("set-cookie", "one=secret"),
+                ("set-cookie", "two=secret"),
+            ] {
+                res.headers_mut().append(name, value.parse().unwrap());
+            }
+            Ok(res)
+        })
         .await
         .unwrap();
-
-    // Collect frames until `response.completed` arrives.
-    let mut seen_types: Vec<String> = Vec::new();
-    while let Some(frame) = ws.next().await {
-        let msg = frame.unwrap();
-        let text = match msg {
-            Message::Text(t) => t.to_string(),
-            Message::Close(_) => break,
-            _ => continue,
-        };
-        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
-        let ty = value
-            .get("type")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        seen_types.push(ty.clone());
-        if ty == "response.completed" {
-            break;
-        }
-    }
-
-    assert_eq!(
-        seen_types,
-        vec![
-            "response.created",
-            "response.output_text.delta",
-            "response.completed"
-        ],
-        "unexpected event order; got {seen_types:?}"
-    );
-
-    // Give async session writers a moment to flush.
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-
-    let events = store.get_events();
-    assert!(
-        events
-            .iter()
-            .any(|e| matches!(e, SessionEvent::Started { .. })),
-        "expected Started event; got {events:?}"
-    );
-    assert!(
-        events
-            .iter()
-            .any(|e| matches!(e, SessionEvent::RequestRecorded { .. })),
-        "expected RequestRecorded event; got {events:?}"
-    );
-    assert!(
-        events
-            .iter()
-            .any(|e| matches!(e, SessionEvent::Completed { .. })),
-        "expected Completed event; got {events:?}"
-    );
-
-    ws.close(None).await.ok();
-}
-
-#[tokio::test]
-async fn ws_runs_two_response_creates_sequentially_on_one_connection() {
-    let mock_server = MockServer::start().await;
-
-    Mock::given(method("POST"))
-        .and(path("/responses"))
-        .respond_with(ResponseTemplate::new(200).set_body_string(upstream_sse_body()))
-        .expect(2)
-        .mount(&mock_server)
-        .await;
-
-    let store = Arc::new(InMemorySessionStore::new());
-
-    let config = OpenAIConfig {
-        api_key: "test-api-key".to_string(),
-        base_url: mock_server.uri(),
-        organization: None,
-        client_config: Default::default(),
-        custom_headers: None,
-        request_body_config: None,
-        response_body_config: None,
-        codex_auth: None,
-        switch_notification_message: None,
-    };
-    let connector = Arc::new(OpenAIConnector::new(config).await.unwrap());
-
-    let port = spawn_passthrough(connector, store.clone()).await;
-    let url = format!("ws://127.0.0.1:{port}/v1/responses");
-    let mut ws = ws_connect(&url).await;
-
-    for _ in 0..2 {
-        let create = json!({
-            "type": "response.create",
-            "response": { "model": "gpt-5", "input": "hi" }
-        });
-        ws.send(Message::Text(create.to_string().into()))
-            .await
-            .unwrap();
-
-        // Drain frames until `response.completed`.
-        loop {
-            let msg = ws.next().await.unwrap().unwrap();
-            let text = match msg {
-                Message::Text(t) => t.to_string(),
-                Message::Close(_) => {
-                    panic!("server closed connection unexpectedly mid-test");
+        for (input, output) in [(WARMUP, WARMED), (FIRST, DONE), (SECOND, END)] {
+            assert_eq!(ws.next().await.unwrap().unwrap(), Message::text(input));
+            if input == FIRST {
+                for message in [
+                    "not json",
+                    r#"{"type":"response.future"}"#,
+                    r#"{"type":"response.output_item.added","item":{"type":"function_call","id":"item","call_id":"call","name":"exec"}}"#,
+                    r#"{"type":"response.function_call_arguments.delta","item_id":"item","delta":"{}"}"#,
+                ] {
+                    ws.send(Message::text(message)).await.unwrap();
                 }
-                _ => continue,
-            };
-            let value: serde_json::Value = serde_json::from_str(&text).unwrap();
-            if value.get("type").and_then(|v| v.as_str()) == Some("response.completed") {
-                break;
+            }
+            ws.send(Message::text(output)).await.unwrap();
+        }
+        assert_eq!(
+            ws.next().await.unwrap().unwrap(),
+            Message::Binary(vec![0, 255].into())
+        );
+        ws.send(Message::Binary(vec![255, 0].into())).await.unwrap();
+        assert_eq!(
+            ws.next().await.unwrap().unwrap(),
+            Message::Ping(vec![1].into())
+        );
+        ws.flush().await.unwrap();
+        ws.send(Message::Ping(vec![2].into())).await.unwrap();
+        assert_eq!(
+            ws.next().await.unwrap().unwrap(),
+            Message::Pong(vec![2].into())
+        );
+        let close = Some(CloseFrame {
+            code: CloseCode::Away,
+            reason: "done".into(),
+        });
+        ws.send(Message::Close(close.clone())).await.unwrap();
+        assert_eq!(ws.next().await.unwrap().unwrap(), Message::Close(close));
+    });
+    let (mut ws, res) = connect_async(req).await.unwrap();
+    let h = res.headers();
+    assert_eq!(h["sec-websocket-protocol"], "responses");
+    assert_eq!(h["x-codex-turn-state"], "turn-out");
+    assert_eq!(h["x-models-etag"], "models");
+    assert_eq!(h["x-codex-websocket-max-message-bytes"], "1234567");
+    assert_eq!(h.get_all("set-cookie").iter().count(), 2);
+    for (input, output) in [(WARMUP, WARMED), (FIRST, DONE), (SECOND, END)] {
+        ws.send(Message::text(input)).await.unwrap();
+        if input == FIRST {
+            assert_eq!(ws.next().await.unwrap().unwrap(), Message::text("not json"));
+            assert_eq!(
+                ws.next().await.unwrap().unwrap(),
+                Message::text(r#"{"type":"response.future"}"#)
+            );
+            for _ in 0..2 {
+                assert!(ws.next().await.unwrap().unwrap().is_text());
             }
         }
+        assert_eq!(ws.next().await.unwrap().unwrap(), Message::text(output));
     }
-
-    ws.close(None).await.ok();
-
-    // Upstream must have received exactly 2 POSTs; wiremock's `.expect(2)` asserts
-    // this implicitly on drop when the mock_server is dropped at end of scope.
+    ws.send(Message::Binary(vec![0, 255].into())).await.unwrap();
+    assert_eq!(
+        ws.next().await.unwrap().unwrap(),
+        Message::Binary(vec![255, 0].into())
+    );
+    ws.send(Message::Ping(vec![1].into())).await.unwrap();
+    assert_eq!(
+        ws.next().await.unwrap().unwrap(),
+        Message::Pong(vec![1].into())
+    );
+    assert_eq!(
+        ws.next().await.unwrap().unwrap(),
+        Message::Ping(vec![2].into())
+    );
+    ws.flush().await.unwrap();
+    assert_eq!(
+        ws.next().await.unwrap().unwrap(),
+        Message::Close(Some(CloseFrame {
+            code: CloseCode::Away,
+            reason: "done".into()
+        }))
+    );
+    ws.flush().await.unwrap();
+    upstream.await.unwrap();
 }
 
 #[tokio::test]
-async fn ws_sends_error_frame_for_unsupported_event_type() {
-    let mock_server = MockServer::start().await;
-
-    // Mount a mock but we don't expect it to be called (response.cancel is rejected
-    // before hitting the upstream).
-    Mock::given(method("POST"))
-        .and(path("/responses"))
-        .respond_with(ResponseTemplate::new(200).set_body_string(upstream_sse_body()))
-        .mount(&mock_server)
-        .await;
-
-    let config = OpenAIConfig {
-        api_key: "test-api-key".to_string(),
-        base_url: mock_server.uri(),
-        organization: None,
-        client_config: Default::default(),
-        custom_headers: None,
-        request_body_config: None,
-        response_body_config: None,
-        codex_auth: None,
-        switch_notification_message: None,
-    };
-    let connector = Arc::new(OpenAIConnector::new(config).await.unwrap());
-    let store = Arc::new(InMemorySessionStore::new());
-    let port = spawn_passthrough(connector, store).await;
-
-    let url = format!("ws://127.0.0.1:{port}/v1/responses");
-    let mut ws = ws_connect(&url).await;
-
-    // Send an unsupported event type.
-    ws.send(Message::Text(r#"{"type":"response.cancel"}"#.into()))
+async fn native_frames_handshake_and_turns_persist_to_sqlite_and_jsonl() {
+    use lunaroute_session_sqlite::SqliteSessionStore;
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("test.db");
+    let logs = dir.path().join("logs");
+    let store = Arc::new(
+        SqliteSessionStore::new(Some(&db), Some(&logs))
+            .await
+            .unwrap(),
+    );
+    timeout(
+        Duration::from_secs(10),
+        exercise("/backend-api/codex/responses", store.clone()),
+    )
+    .await
+    .unwrap();
+    let pool = sqlx::SqlitePool::connect(db.to_str().unwrap())
         .await
         .unwrap();
-
-    let msg = ws.next().await.unwrap().unwrap();
-    let text = match msg {
-        Message::Text(t) => t.to_string(),
-        other => panic!("expected text frame, got {other:?}"),
-    };
-    let value: serde_json::Value = serde_json::from_str(&text).unwrap();
-    assert_eq!(
-        value.get("type").and_then(|v| v.as_str()),
-        Some("error"),
-        "expected type=error; got {value}"
-    );
-    assert_eq!(
-        value
-            .get("error")
-            .and_then(|e| e.get("code"))
-            .and_then(|v| v.as_str()),
-        Some("unsupported_event_type"),
-        "expected code=unsupported_event_type; got {value}"
-    );
-
-    // Unsupported event types must never reach the upstream; the mock server
-    // must have received zero requests.
-    let reqs = mock_server.received_requests().await.unwrap();
-    assert!(
-        reqs.is_empty(),
-        "unsupported event type must not hit upstream; got {} requests",
-        reqs.len()
-    );
-
-    ws.close(None).await.ok();
-}
-
-#[tokio::test]
-async fn ws_works_on_compat_responses_path_and_post_coexists() {
-    // Exercises the /responses compat route (no /v1 prefix).
-    // Pins that the dual-route wiring (GET=WS upgrade, POST=HTTP) is registered
-    // for the compat path.  The POST-coexistence half is omitted because the
-    // mock server returns an SSE body that the non-streaming passthrough handler
-    // cannot parse as JSON; a dedicated HTTP-only test covers POST separately.
-    let mock_server = MockServer::start().await;
-
-    Mock::given(method("POST"))
-        .and(path("/responses"))
-        .respond_with(ResponseTemplate::new(200).set_body_string(upstream_sse_body()))
-        .mount(&mock_server)
-        .await;
-
-    let store = Arc::new(InMemorySessionStore::new());
-
-    let config = OpenAIConfig {
-        api_key: "test-api-key".to_string(),
-        base_url: mock_server.uri(),
-        organization: None,
-        client_config: Default::default(),
-        custom_headers: None,
-        request_body_config: None,
-        response_body_config: None,
-        codex_auth: None,
-        switch_notification_message: None,
-    };
-    let connector = Arc::new(OpenAIConnector::new(config).await.unwrap());
-    let port = spawn_passthrough(connector, store).await;
-
-    // WS upgrade to /responses (no /v1 prefix) — pins compat-route wiring.
-    let url = format!("ws://127.0.0.1:{port}/responses");
-    let mut ws = ws_connect(&url).await;
-
-    let create = json!({
-        "type": "response.create",
-        "response": { "model": "gpt-5", "input": "hi" }
-    });
-    ws.send(Message::Text(create.to_string().into()))
-        .await
-        .unwrap();
-
-    let mut got_completed = false;
-    while let Some(frame) = ws.next().await {
-        let msg = frame.unwrap();
-        let text = match msg {
-            Message::Text(t) => t.to_string(),
-            Message::Close(_) => break,
-            _ => continue,
-        };
-        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
-        if value.get("type").and_then(|v| v.as_str()) == Some("response.completed") {
-            got_completed = true;
-            break;
+    timeout(Duration::from_secs(5), async {
+        loop {
+            if sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM session_stats")
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+                == 2
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
-    }
-    assert!(
-        got_completed,
-        "WS on /responses compat route must drive full pipeline"
+    })
+    .await
+    .unwrap();
+    store.flush().await.unwrap();
+    let row: (i64, i64, i64, i64, i64, String, bool) = sqlx::query_as(
+        "SELECT input_tokens, output_tokens, cache_read_tokens, reasoning_tokens,
+                total_tokens, model_used, success
+         FROM sessions WHERE session_id = 'ws-session' AND request_text = 'hello'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(row, (12, 10, 4, 2, 22, "gpt-test".into(), true));
+    let turns: Vec<(String, i64, i64, i64, i64)> = sqlx::query_as(
+        "SELECT model_name, input_tokens, output_tokens, cache_read_tokens, reasoning_tokens
+         FROM session_stats WHERE session_id = 'ws-session'
+             AND request_id != session_id AND user_agent = 'codex_cli_rs/0.180.0' ORDER BY id",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        turns,
+        [
+            ("gpt-actual".into(), 10, 7, 4, 2),
+            ("gpt-test".into(), 2, 3, 0, 0)
+        ]
     );
-    ws.close(None).await.ok();
+    let tools: Vec<String> =
+        sqlx::query_scalar("SELECT tool_name FROM tool_call_executions ORDER BY tool_name")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(tools, ["exec", "local_shell_call", "patch"]);
+    let file = std::fs::read_dir(logs)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path()
+        .join("ws-session.jsonl");
+    let contents = std::fs::read_to_string(file).unwrap();
+    for secret in [
+        "private-cookie",
+        "one=secret",
+        "two=secret",
+        "abc.subscription.jwt",
+    ] {
+        assert!(!contents.contains(secret));
+    }
+    let events: Vec<SessionEvent> = contents
+        .lines()
+        .map(|s| serde_json::from_str(s).unwrap())
+        .collect();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| matches!(e, SessionEvent::Completed { success: true, .. }))
+            .count(),
+        2
+    );
+    assert!(events.iter().any(
+        |e| matches!(e, SessionEvent::ResponseRecorded {model_used,..} if model_used=="gpt-actual")
+    ));
+}
+
+#[tokio::test]
+async fn short_routes_relay_with_a_failed_recorder() {
+    for path in ["/responses", "/v1/responses"] {
+        timeout(
+            Duration::from_secs(10),
+            exercise(path, Arc::new(InMemorySessionStore::failing())),
+        )
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn upstream_upgrade_rejections_preserve_status_headers_and_body() {
+    for status in [401, 403, 426, 502] {
+        let app = Router::new().route(
+            "/v1/responses",
+            axum::routing::get(move |headers: HeaderMap| async move {
+                assert_eq!(headers["authorization"], "Bearer sk-test");
+                axum::response::Response::builder()
+                    .status(status)
+                    .header("x-codex-turn-state", "rejected")
+                    .header("set-cookie", "a=1")
+                    .header("set-cookie", "b=2")
+                    .body(axum::body::Body::from("raw upstream error"))
+                    .unwrap()
+            }),
+        );
+        let base = proxy(&serve(app).await, Arc::new(InMemorySessionStore::new())).await;
+        let response = reqwest::Client::new()
+            .get(format!("{base}/v1/responses"))
+            .header("authorization", "Bearer sk-test")
+            .header("connection", "Upgrade")
+            .header("upgrade", "websocket")
+            .header("sec-websocket-version", "13")
+            .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status().as_u16(), status);
+        assert_eq!(response.headers()["x-codex-turn-state"], "rejected");
+        assert_eq!(response.headers().get_all("set-cookie").iter().count(), 2);
+        assert_eq!(response.text().await.unwrap(), "raw upstream error");
+    }
+}
+
+#[tokio::test]
+async fn api_key_websocket_relays_oversize_and_records_failures_and_disconnects() {
+    let listener = listen().await;
+    let store = Arc::new(InMemorySessionStore::new());
+    let url = proxy(
+        &format!("http://{}", listener.local_addr().unwrap()),
+        store.clone(),
+    )
+    .await;
+    let upstream = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        #[expect(
+            clippy::result_large_err,
+            reason = "tungstenite fixes the handshake error type"
+        )]
+        let mut ws = accept_hdr_async(tcp, |req: &Request, res: Response| {
+            assert_eq!(req.uri(), "/v1/responses");
+            assert_eq!(req.headers()["authorization"], "Bearer sk-api");
+            assert!(!req.headers().contains_key("chatgpt-account-id"));
+            Ok(res)
+        })
+        .await
+        .unwrap();
+        assert_eq!(ws.next().await.unwrap().unwrap(), Message::text(FIRST));
+        ws.send(Message::text(
+            r#"{"type":"response.failed","response":{"error":{"message":"secret"}}}"#,
+        ))
+        .await
+        .unwrap();
+        assert_eq!(ws.next().await.unwrap().unwrap(), Message::text(SECOND));
+        ws.send(Message::Binary(vec![9; 17 * 1024 * 1024].into()))
+            .await
+            .unwrap();
+        ws.send(Message::text("opaque final")).await.unwrap();
+    });
+    let mut request = format!("{}/responses", url.replace("http://", "ws://"))
+        .into_client_request()
+        .unwrap();
+    request
+        .headers_mut()
+        .insert("authorization", "Bearer sk-api".parse().unwrap());
+    let config = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
+        .max_frame_size(Some(20 * 1024 * 1024));
+    let (mut ws, _) = tokio_tungstenite::connect_async_with_config(request, Some(config), false)
+        .await
+        .unwrap();
+    ws.send(Message::text(FIRST)).await.unwrap();
+    assert!(
+        ws.next()
+            .await
+            .unwrap()
+            .unwrap()
+            .to_text()
+            .unwrap()
+            .contains("secret")
+    );
+    ws.send(Message::text(SECOND)).await.unwrap();
+    assert_eq!(ws.next().await.unwrap().unwrap().len(), 17 * 1024 * 1024);
+    assert_eq!(
+        ws.next().await.unwrap().unwrap(),
+        Message::text("opaque final")
+    );
+    upstream.await.unwrap();
+    drop(ws);
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let events = store.get_events();
+            let errors: Vec<_> = events
+                .iter()
+                .filter_map(|event| match event {
+                    SessionEvent::Completed {
+                        success: false,
+                        error,
+                        ..
+                    } => error.as_deref(),
+                    _ => None,
+                })
+                .collect();
+            if errors.len() == 2 {
+                assert_eq!(errors, ["failed", "interrupted"]);
+                assert!(!serde_json::to_string(&events).unwrap().contains("secret"));
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn additional_backend_upgrades_relay_without_a_responses_schema() {
+    let listener = listen().await;
+    let store = Arc::new(InMemorySessionStore::new());
+    let base = proxy(
+        &format!("http://{}", listener.local_addr().unwrap()),
+        store.clone(),
+    )
+    .await;
+    let upstream = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        #[expect(
+            clippy::result_large_err,
+            reason = "tungstenite fixes the handshake error type"
+        )]
+        let mut ws = accept_hdr_async(tcp, |req: &Request, res: Response| {
+            assert_eq!(req.uri(), "/backend-api/codex/future/socket?version=next");
+            assert_eq!(req.headers()["user-agent"], "codex_cli_rs/999.0.0");
+            assert_eq!(req.headers()["x-future-client"], "vNext");
+            Ok(res)
+        })
+        .await
+        .unwrap();
+        let message = ws.next().await.unwrap().unwrap();
+        ws.send(message).await.unwrap();
+    });
+    let mut request = format!(
+        "{}/backend-api/codex/future/socket?version=next",
+        base.replace("http://", "ws://")
+    )
+    .into_client_request()
+    .unwrap();
+    for (name, value) in [
+        ("authorization", "Bearer test.chatgpt.jwt"),
+        ("user-agent", "codex_cli_rs/999.0.0"),
+        ("x-future-client", "vNext"),
+    ] {
+        request.headers_mut().insert(name, value.parse().unwrap());
+    }
+    let (mut ws, _) = connect_async(request).await.unwrap();
+    let unknown = Message::text(r#"{ "type":"future.start", "generate":false, "extra":[1,2] }"#);
+    ws.send(unknown.clone()).await.unwrap();
+    assert_eq!(ws.next().await.unwrap().unwrap(), unknown);
+    upstream.await.unwrap();
+    assert!(store.get_events().is_empty());
 }

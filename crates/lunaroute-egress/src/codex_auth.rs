@@ -1,107 +1,45 @@
-//! Codex authentication token reading
-//!
-//! This module provides functionality to read authentication tokens from Codex's
-//! auth.json file, with support for file watching and automatic token refresh.
+//! Read server-side Codex credentials only for explicitly configured injection.
 
 use crate::{EgressError, Result};
 use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
-use tracing::{debug, warn};
 
-/// Read Codex authentication token from JSON file
-///
-/// # Arguments
-/// * `auth_file` - Path to the auth JSON file (supports ~ for home directory)
-/// * `token_field` - JSON field name containing the access token
-///
-/// # Returns
-/// * `Ok(Some(String))` - Token successfully read
-/// * `Ok(None)` - File doesn't exist or token field not found
-/// * `Err(...)` - Error reading or parsing file
-pub fn read_codex_token(auth_file: &Path, token_field: &str) -> Result<Option<String>> {
-    // Expand tilde in path
-    let expanded_path = expand_tilde(auth_file)?;
-
-    debug!(
-        "Reading Codex auth token from: {} (field: {})",
-        expanded_path.display(),
-        token_field
-    );
-
-    // Check if file exists
-    if !expanded_path.exists() {
-        debug!(
-            "Codex auth file does not exist: {}",
-            expanded_path.display()
-        );
-        return Ok(None);
+/// Read the access token and account together so a login or refresh cannot
+/// mix values from two versions of the file.
+pub(crate) fn credentials(
+    auth_file: &Path,
+    token_field: &str,
+) -> Result<Option<(String, Option<String>)>> {
+    if token_field.rsplit('.').next() == Some("refresh_token") {
+        return Err(EgressError::ConfigError(
+            "Codex authentication requires an access token".into(),
+        ));
     }
-
-    // Read file contents
-    let contents = fs::read_to_string(&expanded_path).map_err(|e| {
-        EgressError::ConfigError(format!(
-            "Failed to read Codex auth file {}: {}",
-            expanded_path.display(),
-            e
-        ))
-    })?;
-
-    // Parse JSON
-    let json: Value = serde_json::from_str(&contents).map_err(|e| {
-        EgressError::ConfigError(format!(
-            "Failed to parse Codex auth JSON from {}: {}",
-            expanded_path.display(),
-            e
-        ))
-    })?;
-
-    // Extract token field (supports nested paths like "tokens.access_token")
-    let token_value = extract_nested_field(&json, token_field);
-
-    match token_value {
-        Some(Value::String(token)) => {
-            if token.is_empty() {
-                warn!("Codex auth token is empty in {}", expanded_path.display());
-                Ok(None)
-            } else {
-                debug!(
-                    "Successfully read Codex token from {} (length: {} chars)",
-                    expanded_path.display(),
-                    token.len()
-                );
-                Ok(Some(token.clone()))
-            }
+    let path = expand_tilde(auth_file)?;
+    let contents = match fs::read(path) {
+        Ok(data) => data,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => {
+            return Err(EgressError::ConfigError(
+                "Cannot read Codex auth file".into(),
+            ));
         }
-        Some(_) => {
-            warn!(
-                "Codex auth token field '{}' is not a string in {}",
-                token_field,
-                expanded_path.display()
-            );
-            Ok(None)
-        }
-        None => {
-            warn!(
-                "Codex auth token field '{}' not found in {}",
-                token_field,
-                expanded_path.display()
-            );
-            Ok(None)
-        }
-    }
+    };
+    let json: Value = serde_json::from_slice(&contents)
+        .map_err(|_| EgressError::ConfigError("Invalid Codex auth JSON".into()))?;
+    let field = |path: &str| {
+        path.split('.')
+            .try_fold(&json, |value, key| value.get(key))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
+    Ok(field(token_field).map(|token| (token, field("tokens.account_id"))))
 }
 
-/// Extract a nested field from JSON using dot notation (e.g., "tokens.access_token")
-fn extract_nested_field<'a>(json: &'a Value, path: &str) -> Option<&'a Value> {
-    let parts: Vec<&str> = path.split('.').collect();
-    let mut current = json;
-
-    for part in parts {
-        current = current.get(part)?;
-    }
-
-    Some(current)
+pub fn read_codex_token(auth_file: &Path, token_field: &str) -> Result<Option<String>> {
+    Ok(credentials(auth_file, token_field)?.map(|(value, _)| value))
 }
 
 /// Expand tilde (~) in path to home directory

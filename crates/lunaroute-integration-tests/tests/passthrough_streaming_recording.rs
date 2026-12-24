@@ -1208,7 +1208,7 @@ async fn test_anthropic_chunked_responses_over_http() {
     }
 }
 
-fn compress_anthropic_body(body: &[u8], encoding: &str) -> Vec<u8> {
+fn compress_body(body: &[u8], encoding: &str) -> Vec<u8> {
     use std::io::Write;
     match encoding {
         "identity" => body.to_vec(),
@@ -1233,7 +1233,7 @@ fn compress_anthropic_body(body: &[u8], encoding: &str) -> Vec<u8> {
             encoded
         }
         "zstd" => zstd::stream::encode_all(body, 1).unwrap(),
-        "gzip, br" => compress_anthropic_body(&compress_anthropic_body(body, "gzip"), "br"),
+        "gzip, br" => compress_body(&compress_body(body, "gzip"), "br"),
         _ => panic!("unknown test encoding"),
     }
 }
@@ -1246,7 +1246,7 @@ async fn test_anthropic_compressed_response_recording_over_http() {
         "usage":{"input_tokens":0,"output_tokens":0,"cache_read_input_tokens":500,"cache_creation_input_tokens":20}
     }).to_string();
     for encoding in ["identity", "gzip", "deflate", "br", "zstd", "gzip, br"] {
-        let encoded = compress_anthropic_body(body.as_bytes(), encoding);
+        let encoded = compress_body(body.as_bytes(), encoding);
         let upstream = MockServer::start().await;
         Mock::given(method("POST"))
             .respond_with(
@@ -1370,7 +1370,7 @@ async fn test_anthropic_compressed_http_errors_complete_over_http() {
             ),
             (503, "gzip", "<html>Unavailable</html>".to_string()),
         ] {
-            let encoded = compress_anthropic_body(body.as_bytes(), encoding);
+            let encoded = compress_body(body.as_bytes(), encoding);
             let upstream = MockServer::start().await;
             Mock::given(method("POST"))
                 .respond_with(
@@ -1497,7 +1497,7 @@ async fn test_anthropic_truncated_http_bodies_complete() {
 #[tokio::test]
 async fn test_anthropic_recording_size_limit_preserves_http_body() {
     let oversized = vec![b'a'; 32 * 1024 * 1024 + 1];
-    let body = compress_anthropic_body(&oversized, "gzip");
+    let body = compress_body(&oversized, "gzip");
     let upstream = MockServer::start().await;
     Mock::given(method("POST"))
         .respond_with(
@@ -1575,7 +1575,7 @@ async fn native_http_preserves_unknown_payloads_headers_events_and_errors() {
                         .append_header("set-cookie", "first=1").append_header("set-cookie", "second=2"))
                     .expect(1).mount(&upstream).await;
                 let store = Arc::new(InMemorySessionStore::new());
-                let proxy = native_http_proxy(endpoint, &upstream.uri(), recording.then(|| store as Arc<dyn lunaroute_core::session_store::SessionStore>)).await;
+                let proxy = native_http_proxy(endpoint, &upstream.uri(), recording.then_some(store as Arc<dyn lunaroute_core::session_store::SessionStore>)).await;
                 let request = format!(" {{\"model\":\"future-model\",\"stream\":{streaming},\"messages\":[{{\"role\":\"user\",\"content\":[{{\"type\":\"future_block\",\"value\":18446744073709551616123456789}}]}}],\"future_option\":true}} ");
                 let response = raw_http_client().post(format!("{}{endpoint}?beta=true&future=a%2Fb&future=a+b", proxy.url))
                     .header("content-type", "application/json").header("authorization", "Bearer client-token")
@@ -1603,12 +1603,11 @@ async fn native_http_preserves_unknown_payloads_headers_events_and_errors() {
 #[tokio::test]
 async fn native_http_streams_compressed_requests_and_responses_without_parsing_them() {
     for endpoint in ["/v1/messages", "/v1/chat/completions", "/v1/responses"] {
-        let request = compress_anthropic_body(
+        let request = compress_body(
             b"{\"model\":\"future-model\",\"stream\":true,\"future\":true}",
             "gzip",
         );
-        let first =
-            compress_anthropic_body(b"event: future_event\ndata: {\"future\":true}\n\n", "gzip");
+        let first = compress_body(b"event: future_event\ndata: {\"future\":true}\n\n", "gzip");
         let first_clone = first.clone();
         let request_clone = request.clone();
         let upstream = TestHttpServer::start(axum::Router::new().route(
@@ -1698,4 +1697,313 @@ async fn active_passthrough_streams_outlive_the_read_idle_timeout() {
         chunks, 8,
         "each read arrives before the idle timeout even though the whole response takes longer"
     );
+}
+
+async fn codex_proxy(upstream: &str, store: Arc<InMemorySessionStore>) -> TestHttpServer {
+    use lunaroute_egress::openai::CodexUpstreams;
+    let connector = OpenAIConnector::new(OpenAIConfig::new("server-api-key"))
+        .await
+        .unwrap()
+        .with_codex_upstreams(CodexUpstreams {
+            chatgpt_base_url: Some(format!("{upstream}/backend-api")),
+            ..Default::default()
+        });
+    TestHttpServer::start(lunaroute_ingress::openai::passthrough_router(
+        Arc::new(connector),
+        None,
+        None,
+        Some(store),
+        15,
+        true,
+        None,
+    ))
+    .await
+}
+
+#[tokio::test]
+async fn codex_sse_recording_preserves_compression_extensions_and_credentials() {
+    const PATH: &str = "/backend-api/codex/responses";
+    for encoding in ["identity", "gzip", "zstd"] {
+        let upstream = MockServer::start().await;
+        let store = Arc::new(InMemorySessionStore::new());
+        let request=compress_body(br#"{"model":"gpt-test","stream":true,"input":"hi","unknown":{"refresh_token":"request-secret"},"prompt_cache_key":"cache-id"}"#,encoding);
+        let sse = concat!(
+            ": first\r\n\r\n",
+            "data: malformed\n\n",
+            "data: {\"type\":\"new.event\",\"opaque\":true}\n\n",
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"PONG\"}\n\n",
+            "event: response.completed\ndata: {\"response\":{\"model\":\"gpt-real\",\"usage\":{\"input_tokens\":90,\"output_tokens\":21,\"input_tokens_details\":{\"cached_tokens\":70},\"output_tokens_details\":{\"reasoning_tokens\":14}},\"output\":[{\"type\":\"custom_tool_call\",\"name\":\"patch\",\"call_id\":\"c\"}]}}\n\n"
+        );
+        let expected = compress_body(sse.as_bytes(), encoding);
+        Mock::given(method("POST"))
+            .and(path(PATH))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_bytes(expected.clone())
+                    .insert_header("content-type", "text/event-stream; charset=utf-8")
+                    .insert_header("content-encoding", encoding)
+                    .insert_header("x-codex-turn-state", "out")
+                    .insert_header("x-models-etag", "catalog")
+                    .insert_header("x-reasoning-included", "true")
+                    .insert_header("openai-model", "gpt-real")
+                    .insert_header("x-codex-primary-used-percent", "12")
+                    .append_header("set-cookie", "a=private")
+                    .append_header("set-cookie", "b=private"),
+            )
+            .mount(&upstream)
+            .await;
+        let proxy = codex_proxy(&upstream.uri(), store.clone()).await;
+        let headers = [
+            ("authorization", "Bearer client.private.jwt"),
+            ("chatgpt-account-id", "account"),
+            ("originator", "my-codex"),
+            ("user-agent", "codex-test"),
+            ("openai-beta", "future"),
+            ("x-client-request-id", "request"),
+            ("x-openai-subagent", "review"),
+            ("x-codex-turn-state", "in"),
+            ("cookie", "private-cookie"),
+            ("content-encoding", encoding),
+            ("accept-encoding", "gzip, zstd"),
+        ];
+        let mut builder = raw_http_client().post(format!("{}{PATH}?test=1&test=2", proxy.url));
+        for (key, value) in headers {
+            builder = builder.header(key, value);
+        }
+        let response = builder.body(request.clone()).send().await.unwrap();
+        assert_eq!(response.status(), 200);
+        for (key, value) in [
+            ("content-encoding", encoding),
+            ("x-codex-turn-state", "out"),
+            ("x-models-etag", "catalog"),
+            ("x-reasoning-included", "true"),
+            ("openai-model", "gpt-real"),
+            ("x-codex-primary-used-percent", "12"),
+        ] {
+            assert_eq!(response.headers()[key], value);
+        }
+        assert_eq!(response.headers().get_all("set-cookie").iter().count(), 2);
+        assert_eq!(response.bytes().await.unwrap(), expected);
+        let captured = upstream.received_requests().await.unwrap();
+        assert_eq!(captured[0].body, request);
+        assert_eq!(captured[0].url.query(), Some("test=1&test=2"));
+        for (key, value) in headers {
+            assert_eq!(captured[0].headers[key], value);
+        }
+        let events = wait_for_stream_completion(&store).await;
+        let SessionEvent::Completed {
+            session_id,
+            final_stats,
+            ..
+        } = assert_single_completion(&events, true)
+        else {
+            unreachable!()
+        };
+        assert_eq!(session_id, "cache-id");
+        let t = &final_stats.total_tokens;
+        assert_eq!(
+            (
+                t.total_input,
+                t.total_output,
+                t.total_cache_read,
+                t.total_reasoning,
+                t.grand_total
+            ),
+            (90, 21, 70, 14, 111)
+        );
+        assert_eq!(final_stats.tool_summary.total_tool_calls, 1);
+        assert!(events.iter().any(|e|matches!(e,SessionEvent::ResponseRecorded{model_used,response_text,..} if model_used=="gpt-real" && response_text=="PONG")));
+        let json = serde_json::to_string(&events).unwrap();
+        for secret in [
+            "client.private.jwt",
+            "private-cookie",
+            "a=private",
+            "request-secret",
+        ] {
+            assert!(!json.contains(secret));
+        }
+        assert_completion_persisted(&events, true).await;
+    }
+}
+
+#[tokio::test]
+async fn codex_http_errors_interrupted_streams_and_compaction() {
+    for (path, status, body, reason) in [
+        ("responses", 403, "private-error", "HTTP 403"),
+        ("responses", 502, "not-json", "HTTP 502"),
+        (
+            "responses",
+            200,
+            "data: {\"type\":\"response.failed\",\"response\":{\"error\":\"private-error\"}}\n\n",
+            "failed",
+        ),
+        (
+            "responses",
+            200,
+            "data: {\"type\":\"response.incomplete\"}\n\n",
+            "incomplete",
+        ),
+        (
+            "responses",
+            200,
+            "data: {\"type\":\"response.created\"}\n\n",
+            "interrupted",
+        ),
+        (
+            "responses/compact",
+            200,
+            r#"{"object":"response.compaction","usage":{"input_tokens":6,"output_tokens":3}}"#,
+            "completed",
+        ),
+    ] {
+        let upstream = MockServer::start().await;
+        let store = Arc::new(InMemorySessionStore::new());
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(status)
+                    .set_body_string(body)
+                    .insert_header("x-codex-turn-state", "state"),
+            )
+            .mount(&upstream)
+            .await;
+        let proxy = codex_proxy(&upstream.uri(), store.clone()).await;
+        let response = raw_http_client()
+            .post(format!("{}/backend-api/codex/{path}", proxy.url))
+            .header("session-id", "client-id")
+            .json(&json!({"model":"gpt","stream":path=="responses","prompt_cache_key":"other"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), status);
+        assert_eq!(response.headers()["x-codex-turn-state"], "state");
+        assert_eq!(response.text().await.unwrap(), body);
+        let events = wait_for_stream_completion(&store).await;
+        let SessionEvent::Completed {
+            session_id,
+            finish_reason,
+            final_stats,
+            ..
+        } = assert_single_completion(&events, reason == "completed")
+        else {
+            unreachable!()
+        };
+        assert_eq!(session_id, "client-id");
+        assert_eq!(finish_reason.as_deref(), Some(reason));
+        if reason == "completed" {
+            assert_eq!(final_stats.total_tokens.grand_total, 9);
+        }
+        assert!(
+            !serde_json::to_string(&events)
+                .unwrap()
+                .contains("private-error")
+        );
+    }
+}
+
+#[tokio::test]
+async fn codex_stream_flushes_before_eof_and_survives_failed_storage_and_oversize() {
+    use axum::response::IntoResponse;
+    use tokio::time::{Duration, timeout};
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let upstream_gate = gate.clone();
+    let upstream = TestHttpServer::start(axum::Router::new().fallback(move || {
+        let gate = upstream_gate.clone();
+        async move {
+            let start = futures::stream::once(async {
+                Ok::<_, std::io::Error>(axum::body::Bytes::from_static(b": first\n\n"))
+            });
+            let tail = futures::stream::once(async move {
+                gate.notified().await;
+                Ok(axum::body::Bytes::from(vec![b'x'; 33 * 1024 * 1024]))
+            });
+            (
+                [("content-type", "text/event-stream")],
+                Body::from_stream(start.chain(tail)),
+            )
+                .into_response()
+        }
+    }))
+    .await;
+    let proxy = codex_proxy(&upstream.url, Arc::new(InMemorySessionStore::failing())).await;
+    let mut response = timeout(
+        Duration::from_secs(5),
+        raw_http_client()
+            .post(format!("{}/backend-api/codex/responses", proxy.url))
+            .header("accept-encoding", "gzip")
+            .json(&json!({"model":"gpt","stream":true}))
+            .send(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(!response.headers().contains_key("content-encoding"));
+    assert_eq!(
+        timeout(Duration::from_secs(2), response.chunk())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap(),
+        ": first\n\n"
+    );
+    gate.notify_one();
+    let mut size = 0;
+    while let Some(chunk) = response.chunk().await.unwrap() {
+        size += chunk.len();
+    }
+    assert_eq!(size, 33 * 1024 * 1024);
+}
+
+#[tokio::test]
+async fn codex_version_and_new_fields_are_opaque_to_the_proxy() {
+    let upstream = MockServer::start().await;
+    let sse = concat!(
+        "data: {\"type\":\"response.new_operation\",\"extra\":true}\n\n",
+        "data: {\"type\":\"response.done\",\"response\":{\"model\":\"gpt-other\",\"usage\":",
+        "{\"prompt_tokens\":5,\"completion_tokens\":3,\"prompt_tokens_details\":{\"cached_tokens\":4},",
+        "\"completion_tokens_details\":{\"reasoning_tokens\":2}}}}\n\n"
+    );
+    Mock::given(method("POST"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_bytes(sse)
+                .insert_header("content-type", "text/event-stream"),
+        )
+        .mount(&upstream)
+        .await;
+    for version in ["0.118.0", "0.180.0", "999.0.0-dev.1"] {
+        let store = Arc::new(InMemorySessionStore::new());
+        let proxy = codex_proxy(&upstream.uri(), store.clone()).await;
+        let ua = format!("codex_cli_rs/{version}");
+        let body = r#"{ "input":"hello", "model":"gpt-other", "new_field":{"level":12} }"#;
+        let res = raw_http_client()
+            .post(format!("{}/backend-api/codex/responses", proxy.url))
+            .header("user-agent", &ua)
+            .header("x-client-extension", version)
+            .header("chatgpt-account-id", "account")
+            .header("authorization", "Bearer opaque")
+            .body(body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.bytes().await.unwrap(), sse);
+        let received = upstream.received_requests().await.unwrap();
+        let request = received.last().unwrap();
+        assert_eq!(request.headers["user-agent"], ua);
+        assert_eq!(request.headers["x-client-extension"], version);
+        assert_eq!(request.body, body.as_bytes());
+        let events = wait_for_stream_completion(&store).await;
+        let SessionEvent::Completed { final_stats, .. } = assert_single_completion(&events, true)
+        else {
+            unreachable!()
+        };
+        let tokens = &final_stats.total_tokens;
+        assert_eq!(
+            (
+                tokens.grand_total,
+                tokens.total_cache_read,
+                tokens.total_reasoning
+            ),
+            (8, 4, 2)
+        );
+    }
 }

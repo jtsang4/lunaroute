@@ -2,7 +2,7 @@
 
 use crate::{
     EgressError, Result,
-    client::{HttpClientConfig, create_client, with_retry},
+    client::{HttpClientConfig, client_builder, create_client, with_retry},
 };
 use async_trait::async_trait;
 use futures::Stream;
@@ -18,8 +18,7 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::{Arc, RwLock};
-use tracing::{debug, instrument, warn};
+use tracing::{debug, instrument};
 
 /// Codex authentication configuration
 #[derive(Debug, Clone)]
@@ -36,7 +35,7 @@ pub struct CodexAuthConfig {
 
     /// Optional account ID to send as chatgpt-account-id header
     /// If set, will override client's chatgpt-account-id header
-    /// If not set, client's header will pass through unchanged
+    /// Otherwise read the account associated with the server token.
     pub account_id: Option<String>,
 }
 
@@ -135,250 +134,200 @@ impl OpenAIConfig {
     }
 }
 
+/// Independent trust boundaries for the built-in OpenAI provider.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum OpenAITarget {
+    Api,
+    Codex,
+    ChatGpt,
+    OAuth,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CodexUpstreams {
+    pub chatgpt_base_url: Option<String>,
+    pub codex_base_url: Option<String>,
+    pub oauth_base_url: Option<String>,
+}
+
 /// OpenAI connector
 pub struct OpenAIConnector {
     config: OpenAIConfig,
     client: Client,
-    codex_token_cache: Option<Arc<RwLock<Option<String>>>>,
+    raw_client: Client,
+    upgrade_client: Client,
+    upstreams: CodexUpstreams,
 }
 
 impl OpenAIConnector {
-    /// Create a new OpenAI connector
-    ///
-    /// If Codex authentication is enabled, reads and caches the access_token
-    /// from auth.json at startup.
     pub async fn new(config: OpenAIConfig) -> Result<Self> {
         let client = create_client(&config.client_config)?;
-
-        // Initialize token cache if Codex auth is enabled
-        let codex_token_cache = if let Some(ref codex_auth) = config.codex_auth {
-            if codex_auth.enabled {
-                let cache = Arc::new(RwLock::new(None));
-
-                // Read access_token from auth.json and cache it
-                debug!("Codex auth enabled, reading access_token from auth.json");
-
-                match crate::codex_auth::read_codex_token(
-                    &codex_auth.auth_file,
-                    "tokens.access_token",
-                ) {
-                    Ok(Some(access_token)) => {
-                        debug!("Successfully read access_token from auth.json");
-                        if let Ok(mut cache_guard) = cache.write() {
-                            *cache_guard = Some(access_token);
-                            debug!("Cached access_token for use in requests");
-                        }
-                    }
-                    Ok(None) => {
-                        debug!(
-                            "No access_token found in auth.json, will use configured token_field: {}",
-                            codex_auth.token_field
-                        );
-                        // Cache remains None, will read from token_field on first request
-                    }
-                    Err(e) => {
-                        warn!(
-                            "Failed to read access_token from auth.json: {}. Will use configured token_field: {}",
-                            e, codex_auth.token_field
-                        );
-                        // Cache remains None, will fall back to token_field
-                    }
-                }
-
-                Some(cache)
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-
         Ok(Self {
+            raw_client: client_builder(&config.client_config).build()?,
+            // HTTP/1.1 Upgrade must not negotiate h2 over TLS.
+            upgrade_client: client_builder(&config.client_config).http1_only().build()?,
+            upstreams: CodexUpstreams::default(),
             config,
             client,
-            codex_token_cache,
         })
     }
 
-    /// Get Codex authentication token (with caching)
-    ///
-    /// Reads token from configured Codex auth file and caches it in memory.
-    /// Returns None if Codex auth is disabled or token cannot be read.
-    fn get_codex_token(&self) -> Option<String> {
-        // Check if Codex auth is enabled
-        let codex_auth = self.config.codex_auth.as_ref()?;
-        if !codex_auth.enabled {
-            return None;
-        }
-
-        let cache = self.codex_token_cache.as_ref()?;
-
-        // Try to read from cache first
-        if let Ok(cache_guard) = cache.read()
-            && let Some(ref token) = *cache_guard
-        {
-            debug!("Using cached Codex token");
-            return Some(token.clone());
-        }
-
-        // Cache miss - read from file
-        match crate::codex_auth::read_codex_token(&codex_auth.auth_file, &codex_auth.token_field) {
-            Ok(Some(token)) => {
-                // Cache the token
-                if let Ok(mut cache_guard) = cache.write() {
-                    *cache_guard = Some(token.clone());
-                }
-                debug!("Codex token read from file and cached");
-                Some(token)
-            }
-            Ok(None) => {
-                debug!("Codex auth file exists but no valid token found");
-                None
-            }
-            Err(e) => {
-                warn!("Failed to read Codex token: {}", e);
-                None
-            }
-        }
-    }
-
-    /// Get Codex account ID to use for chatgpt-account-id header
-    ///
-    /// Priority order:
-    /// 1. Configured account_id (if set explicitly)
-    /// 2. Account ID from auth.json file (if available)
-    ///
-    /// Returns None if Codex auth is disabled or no account_id is available.
-    fn get_codex_account_id(&self) -> Option<String> {
-        // Check if Codex auth is enabled
-        let codex_auth = self.config.codex_auth.as_ref()?;
-        if !codex_auth.enabled {
-            return None;
-        }
-
-        // 1. Check if account_id is explicitly configured
-        if let Some(ref account_id) = codex_auth.account_id {
-            debug!("Using configured account_id: {}", account_id);
-            return Some(account_id.clone());
-        }
-
-        // 2. Try to read account_id from the auth file (tokens.account_id)
-        match crate::codex_auth::read_codex_token(&codex_auth.auth_file, "tokens.account_id") {
-            Ok(Some(account_id)) => {
-                debug!(
-                    "Successfully read account_id from auth.json: {}",
-                    account_id
-                );
-                Some(account_id)
-            }
-            Ok(None) => {
-                debug!("Codex auth file exists but no account_id found");
-                None
-            }
-            Err(e) => {
-                warn!("Failed to read Codex account_id: {}", e);
-                None
-            }
-        }
-    }
-
-    /// Check if we should override client's chatgpt-account-id header
-    /// Returns true if account_id is explicitly configured (overrides client header)
-    /// Returns false otherwise (client header passes through)
-    fn should_override_account_id(&self) -> bool {
-        if let Some(ref codex_auth) = self.config.codex_auth {
-            codex_auth.enabled && codex_auth.account_id.is_some()
-        } else {
-            false
-        }
-    }
-
-    /// Returns true when `codex_auth` is enabled and we should masquerade as
-    /// the Codex CLI by overriding the `User-Agent` and `originator` headers.
-    ///
-    /// This is defense-in-depth for the `chatgpt.com/backend-api/codex` upstream.
-    /// Cloudflare's bot detection primarily uses TLS JA3 fingerprinting, so
-    /// matching these headers alone won't defeat it — but it removes LunaRoute's
-    /// default `LunaRoute/x.y.z` UA as a signal and provides the expected
-    /// `originator: codex_cli_rs` value.
+    // Normalized requests can use explicit auth on custom connectors. The
+    // OpenAI API origin only accepts API keys.
     fn uses_codex_auth(&self) -> bool {
+        self.codex_auth_enabled()
+            && reqwest::Url::parse(&self.config.base_url)
+                .is_ok_and(|url| url.host_str() != Some("api.openai.com"))
+    }
+
+    fn get_codex_account_id(&self) -> Option<String> {
+        let auth = self
+            .config
+            .codex_auth
+            .as_ref()
+            .filter(|_| self.uses_codex_auth())?;
+        auth.account_id.clone().or_else(|| {
+            crate::codex_auth::read_codex_token(&auth.auth_file, "tokens.account_id")
+                .ok()
+                .flatten()
+        })
+    }
+
+    fn should_override_account_id(&self) -> bool {
+        self.uses_codex_auth()
+            && self
+                .config
+                .codex_auth
+                .as_ref()
+                .is_some_and(|c| c.account_id.is_some())
+    }
+
+    fn get_fallback_auth_header(&self) -> Option<String> {
+        if let Some(auth) = &self.config.codex_auth
+            && self.uses_codex_auth()
+            && let Ok(Some(token)) =
+                crate::codex_auth::read_codex_token(&auth.auth_file, &auth.token_field)
+        {
+            return Some(format!("Bearer {token}"));
+        }
+        (!self.config.api_key.is_empty()).then(|| format!("Bearer {}", self.config.api_key))
+    }
+
+    pub fn with_codex_upstreams(mut self, upstreams: CodexUpstreams) -> Self {
+        self.upstreams = upstreams;
+        self
+    }
+
+    pub fn codex_auth_enabled(&self) -> bool {
         self.config
             .codex_auth
             .as_ref()
-            .map(|c| c.enabled)
-            .unwrap_or(false)
+            .is_some_and(|auth| auth.enabled)
     }
 
-    /// Get the authorization header value to use as fallback (when client doesn't provide one)
-    ///
-    /// Priority order:
-    /// 1. Codex auth token (if enabled and available)
-    /// 2. Configured API key (if not empty)
-    /// 3. None (no fallback available)
-    fn get_fallback_auth_header(&self) -> Option<String> {
-        // 1. Try Codex auth first
-        if let Some(token) = self.get_codex_token() {
-            debug!("Using Codex authentication as fallback");
-            return Some(format!("Bearer {}", token));
-        }
-
-        // 2. Fall back to configured API key
-        if !self.config.api_key.is_empty() {
-            debug!("Using configured API key as fallback");
-            return Some(format!("Bearer {}", self.config.api_key));
-        }
-
-        // 3. No fallback auth available
-        debug!("No fallback auth available");
-        None
-    }
-
-    /// Forward an HTTP request without validating the upstream response schema or status.
-    pub async fn passthrough_response(
+    /// The caller selects the destination before stripping connection-specific headers.
+    /// Only the API destination may use a configured API key.
+    pub fn native_request(
         &self,
-        endpoint: &str,
-        body: bytes::Bytes,
+        target: OpenAITarget,
+        method: reqwest::Method,
+        path_and_query: &str,
         mut headers: reqwest::header::HeaderMap,
-        query: Option<&str>,
-    ) -> Result<reqwest::Response> {
-        let client_auth = headers
-            .get_all("authorization")
-            .iter()
-            .any(|value| !value.as_bytes().is_empty());
-        let client_account = headers.contains_key("chatgpt-account-id");
-        if self.should_override_account_id() {
-            headers.remove("chatgpt-account-id");
+        upgrade: bool,
+    ) -> Result<reqwest::RequestBuilder> {
+        let backend = self
+            .upstreams
+            .chatgpt_base_url
+            .as_deref()
+            .unwrap_or("https://chatgpt.com/backend-api")
+            .trim_end_matches('/');
+        let base = match target {
+            OpenAITarget::Api => self.config.base_url.trim_end_matches('/'),
+            OpenAITarget::Codex => self
+                .upstreams
+                .codex_base_url
+                .as_deref()
+                .map(|url| url.trim_end_matches('/'))
+                .unwrap_or(backend),
+            OpenAITarget::ChatGpt => backend,
+            OpenAITarget::OAuth => self
+                .upstreams
+                .oauth_base_url
+                .as_deref()
+                .unwrap_or("https://auth.openai.com/oauth")
+                .trim_end_matches('/'),
+        };
+        let prefix = if target == OpenAITarget::Codex && self.upstreams.codex_base_url.is_none() {
+            "/codex"
+        } else {
+            ""
+        };
+        let url = format!("{base}{prefix}{path_and_query}");
+        let client = if upgrade {
+            &self.upgrade_client
+        } else {
+            &self.raw_client
+        };
+        headers.remove("host");
+        let mut request = client.request(method, url);
+        if target == OpenAITarget::Api
+            && !headers.contains_key("authorization")
+            && !self.config.api_key.is_empty()
+        {
+            request = request.bearer_auth(&self.config.api_key);
         }
-        if self.uses_codex_auth() {
+        if target == OpenAITarget::Codex
+            && let Some(auth) = self.config.codex_auth.as_ref().filter(|auth| auth.enabled)
+        {
+            let (token, account) =
+                crate::codex_auth::credentials(&auth.auth_file, &auth.token_field)?
+                    .filter(|(token, _)| !token.starts_with("sk-"))
+                    .ok_or_else(|| EgressError::ConfigError("Missing Codex access token".into()))?;
+            headers.remove("authorization");
+            headers.remove("chatgpt-account-id");
+            request = request.bearer_auth(token);
+            if let Some(account) = auth.account_id.as_ref().or(account.as_ref()) {
+                request = request.header("chatgpt-account-id", account);
+            }
             headers.remove("user-agent");
             headers.remove("originator");
-        }
-        let mut url = format!("{}/{}", self.config.base_url, endpoint);
-        if let Some(query) = query {
-            url.push('?');
-            url.push_str(query);
-        }
-        let mut request = self.client.post(url).headers(headers);
-        if !client_auth && let Some(auth) = self.get_fallback_auth_header() {
-            request = request.header("authorization", auth);
-        }
-        if (!client_account || self.should_override_account_id())
-            && let Some(account) = self.get_codex_account_id()
-        {
-            request = request.header("chatgpt-account-id", account);
-        }
-        if self.uses_codex_auth() {
             request = request
                 .header("user-agent", crate::codex_headers::codex_user_agent())
                 .header("originator", crate::codex_headers::CODEX_ORIGINATOR);
         }
-        Ok(request.body(body).send().await?)
+        Ok(request.headers(headers))
+    }
+
+    pub async fn passthrough_response(
+        &self,
+        endpoint: &str,
+        body: bytes::Bytes,
+        headers: reqwest::header::HeaderMap,
+        query: Option<&str>,
+    ) -> Result<reqwest::Response> {
+        let mut path = format!("/{endpoint}");
+        if let Some(query) = query {
+            path.push('?');
+            path.push_str(query);
+        }
+        Ok(self
+            .native_request(
+                OpenAITarget::Api,
+                reqwest::Method::POST,
+                &path,
+                headers,
+                false,
+            )?
+            .body(body)
+            .send()
+            .await
+            .map_err(reqwest::Error::without_url)?)
     }
 
     /// Send a raw JSON request directly to OpenAI (passthrough mode)
     /// This skips normalization for OpenAI→OpenAI routing, preserving 100% API fidelity.
     /// Still parses the response to extract metrics (tokens, model, etc.)
-    #[instrument(skip(self, request_json))]
+    #[instrument(skip(self, request_json, headers))]
     pub async fn send_passthrough(
         &self,
         request_json: serde_json::Value,
@@ -389,7 +338,7 @@ impl OpenAIConnector {
     }
 
     /// Send with context for custom headers and body modifications
-    #[instrument(skip(self, request_json))]
+    #[instrument(skip(self, request_json, headers))]
     pub async fn send_passthrough_with_context(
         &self,
         mut request_json: serde_json::Value,
@@ -422,7 +371,7 @@ impl OpenAIConnector {
     }
 
     /// Send a raw JSON request to a specific OpenAI endpoint (passthrough mode)
-    #[instrument(skip(self, request_json))]
+    #[instrument(skip(self, request_json, headers))]
     pub async fn send_passthrough_to_endpoint(
         &self,
         endpoint: &str,
@@ -481,7 +430,7 @@ impl OpenAIConnector {
 
                 // Add chatgpt-account-id header if configured or available from auth.json
                 if let Some(account_id) = self.get_codex_account_id() {
-                    debug!("Adding chatgpt-account-id header: {}", account_id);
+
                     request_builder = request_builder.header("chatgpt-account-id", account_id);
                 }
 
@@ -498,16 +447,6 @@ impl OpenAIConnector {
 
                 let response = request_builder.body(json_string).send().await?;
 
-                debug!("┌─────────────────────────────────────────────────────────");
-                debug!("│ OpenAI Passthrough Response Headers");
-                debug!("├─────────────────────────────────────────────────────────");
-                debug!("│ Status: {}", response.status());
-                for (name, value) in response.headers() {
-                    if let Ok(val_str) = value.to_str() {
-                        debug!("│ {}: {}", name, val_str);
-                    }
-                }
-                debug!("└─────────────────────────────────────────────────────────");
 
                 self.handle_openai_passthrough_response(response).await
             }
@@ -518,7 +457,7 @@ impl OpenAIConnector {
     }
 
     /// Send raw bytes to a specific OpenAI endpoint (true passthrough mode - no parsing/re-serializing)
-    #[instrument(skip(self, body))]
+    #[instrument(skip(self, body, headers))]
     pub async fn send_passthrough_to_endpoint_bytes(
         &self,
         endpoint: &str,
@@ -577,7 +516,7 @@ impl OpenAIConnector {
 
                 // Add chatgpt-account-id header if configured or available from auth.json
                 if let Some(account_id) = self.get_codex_account_id() {
-                    debug!("Adding chatgpt-account-id header: {}", account_id);
+
                     request_builder = request_builder.header("chatgpt-account-id", account_id);
                 }
 
@@ -595,17 +534,6 @@ impl OpenAIConnector {
                 // Send raw body bytes without any parsing/re-serialization
                 let response = request_builder.body(body).send().await?;
 
-                // Log response headers at debug level
-                debug!("┌─────────────────────────────────────────────────────────");
-                debug!("│ OpenAI Passthrough Response Headers");
-                debug!("├─────────────────────────────────────────────────────────");
-                debug!("│ Status: {}", response.status());
-                for (name, value) in response.headers() {
-                    if let Ok(val_str) = value.to_str() {
-                        debug!("│ {}: {}", name, val_str);
-                    }
-                }
-                debug!("└─────────────────────────────────────────────────────────");
 
                 self.handle_openai_passthrough_response(response).await
             }
@@ -732,7 +660,6 @@ impl OpenAIConnector {
 
         // Add chatgpt-account-id header if configured or available from auth.json
         if let Some(account_id) = self.get_codex_account_id() {
-            debug!("Adding chatgpt-account-id header: {}", account_id);
             request_builder = request_builder.header("chatgpt-account-id", account_id);
         }
 
@@ -753,17 +680,6 @@ impl OpenAIConnector {
             .await
             .map_err(EgressError::from)?;
 
-        debug!("┌─────────────────────────────────────────────────────────");
-        debug!("│ OpenAI Streaming Passthrough Response Headers");
-        debug!("├─────────────────────────────────────────────────────────");
-        debug!("│ Status: {}", response.status());
-        for (name, value) in response.headers() {
-            if let Ok(val_str) = value.to_str() {
-                debug!("│ {}: {}", name, val_str);
-            }
-        }
-        debug!("└─────────────────────────────────────────────────────────");
-
         if !response.status().is_success() {
             let status = response.status().as_u16();
             let body = response
@@ -777,87 +693,6 @@ impl OpenAIConnector {
         }
 
         Ok(response)
-    }
-
-    /// Send a GET request to a specific OpenAI endpoint (passthrough mode)
-    pub async fn get_passthrough(
-        &self,
-        endpoint: &str,
-        headers: std::collections::HashMap<String, String>,
-    ) -> Result<serde_json::Value> {
-        debug!(
-            "Sending GET passthrough request to OpenAI {} endpoint",
-            endpoint
-        );
-
-        let mut request_builder = self
-            .client
-            .get(format!("{}/{}", self.config.base_url, endpoint));
-
-        let should_override_account_id = self.should_override_account_id();
-        let uses_codex_auth = self.uses_codex_auth();
-        let mut client_provided_auth = false;
-
-        // Preserve client authentication; server credentials are fallbacks
-        for (name, value) in &headers {
-            let name_lower = name.to_lowercase();
-
-            // Track if client provided authorization
-            if name_lower == "authorization" {
-                client_provided_auth = true;
-            }
-
-            // Skip client's chatgpt-account-id header if we have configured account_id
-            if should_override_account_id && name_lower == "chatgpt-account-id" {
-                debug!(
-                    "Skipping client chatgpt-account-id header (configured account_id will override)"
-                );
-                continue;
-            }
-
-            if uses_codex_auth && (name_lower == "user-agent" || name_lower == "originator") {
-                continue;
-            }
-
-            request_builder = request_builder.header(name, value);
-        }
-
-        // Use fallback auth only if client didn't provide auth
-        if !client_provided_auth && let Some(auth_header) = self.get_fallback_auth_header() {
-            request_builder = request_builder.header("Authorization", auth_header);
-        }
-
-        // Add chatgpt-account-id header if configured or available from auth.json
-        if let Some(account_id) = self.get_codex_account_id() {
-            debug!("Adding chatgpt-account-id header: {}", account_id);
-            request_builder = request_builder.header("chatgpt-account-id", account_id);
-        }
-
-        if uses_codex_auth {
-            let ua = crate::codex_headers::codex_user_agent();
-            debug!("Overriding User-Agent to match Codex CLI: {}", ua);
-            request_builder = request_builder
-                .header("User-Agent", ua)
-                .header("originator", crate::codex_headers::CODEX_ORIGINATOR);
-        }
-
-        let response = request_builder.send().await?;
-
-        if !response.status().is_success() {
-            let status = response.status();
-            let error_text = response.text().await.unwrap_or_default();
-            return Err(EgressError::ProviderError {
-                status_code: status.as_u16(),
-                message: error_text,
-            });
-        }
-
-        let json = response
-            .json()
-            .await
-            .map_err(|e| EgressError::ParseError(e.to_string()))?;
-
-        Ok(json)
     }
 
     /// Stream raw bytes to a specific OpenAI endpoint (true passthrough mode - no parsing/re-serializing)
@@ -912,7 +747,6 @@ impl OpenAIConnector {
 
         // Add chatgpt-account-id header if configured or available from auth.json
         if let Some(account_id) = self.get_codex_account_id() {
-            debug!("Adding chatgpt-account-id header: {}", account_id);
             request_builder = request_builder.header("chatgpt-account-id", account_id);
         }
 
@@ -924,43 +758,12 @@ impl OpenAIConnector {
                 .header("originator", crate::codex_headers::CODEX_ORIGINATOR);
         }
 
-        debug!("=== ALL HEADERS BEING SENT TO OPENAI ===");
-        // Show actual headers being sent (after filtering)
-        for (name, _value) in request_builder
-            .try_clone()
-            .unwrap()
-            .build()
-            .unwrap()
-            .headers()
-        {
-            if name.as_str().to_lowercase() == "authorization" {
-                debug!("  authorization: [REDACTED]");
-            } else if let Some(value) = headers.get(name.as_str()) {
-                debug!("  {}: {}", name, value);
-            }
-        }
-
-        // In passthrough mode, do NOT apply organization header - use only client headers
-        // request_builder = request_builder.apply_organization_header(&self.config);
-
         // Send raw body bytes without any parsing/re-serialization
         let response = request_builder
             .body(body)
             .send()
             .await
             .map_err(EgressError::from)?;
-
-        // Log response headers at debug level
-        debug!("┌─────────────────────────────────────────────────────────");
-        debug!("│ OpenAI Streaming Passthrough Response Headers");
-        debug!("├─────────────────────────────────────────────────────────");
-        debug!("│ Status: {}", response.status());
-        for (name, value) in response.headers() {
-            if let Ok(val_str) = value.to_str() {
-                debug!("│ {}: {}", name, val_str);
-            }
-        }
-        debug!("└─────────────────────────────────────────────────────────");
 
         if !response.status().is_success() {
             let status = response.status().as_u16();
@@ -1137,22 +940,6 @@ impl Provider for OpenAIConnector {
                     lunaroute_core::template::substitute_headers(custom_headers, &mut template_ctx);
             }
 
-            // Log request headers at debug level
-            debug!("┌─────────────────────────────────────────────────────────");
-            debug!("│ OpenAI Request Headers");
-            debug!("├─────────────────────────────────────────────────────────");
-            debug!("│ Authorization: Bearer <api_key>");
-            debug!("│ Content-Type: application/json");
-            if let Some(ref org) = self.config.organization {
-                debug!("│ OpenAI-Organization: {}", org);
-            }
-
-            // Log custom headers if present
-            for (name, value) in &headers_to_apply {
-                debug!("│ {}: {}", name, value);
-            }
-            debug!("└─────────────────────────────────────────────────────────");
-
             let max_retries = self.config.client_config.max_retries;
             let result = with_retry(max_retries, || {
                 let request_json = request_json.clone();
@@ -1176,18 +963,6 @@ impl Provider for OpenAIConnector {
 
                     let response = request_builder.json(&request_json).send().await?;
 
-                    // Log response headers at debug level
-                    debug!("┌─────────────────────────────────────────────────────────");
-                    debug!("│ OpenAI Response Headers");
-                    debug!("├─────────────────────────────────────────────────────────");
-                    debug!("│ Status: {}", response.status());
-                    for (name, value) in response.headers() {
-                        if let Ok(val_str) = value.to_str() {
-                            debug!("│ {}: {}", name, val_str);
-                        }
-                    }
-                    debug!("└─────────────────────────────────────────────────────────");
-
                     response.handle_openai_response().await
                 }
             })
@@ -1197,15 +972,6 @@ impl Provider for OpenAIConnector {
             Ok(normalized)
         } else {
             // Legacy path without modifications: use original struct-based approach
-            debug!("┌─────────────────────────────────────────────────────────");
-            debug!("│ OpenAI Request Headers");
-            debug!("├─────────────────────────────────────────────────────────");
-            debug!("│ Authorization: Bearer <api_key>");
-            debug!("│ Content-Type: application/json");
-            if let Some(ref org) = self.config.organization {
-                debug!("│ OpenAI-Organization: {}", org);
-            }
-            debug!("└─────────────────────────────────────────────────────────");
 
             let max_retries = self.config.client_config.max_retries;
             let result = with_retry(max_retries, || {
@@ -1223,17 +989,6 @@ impl Provider for OpenAIConnector {
                     }
 
                     let response = request_builder.json(&openai_req).send().await?;
-
-                    debug!("┌─────────────────────────────────────────────────────────");
-                    debug!("│ OpenAI Response Headers");
-                    debug!("├─────────────────────────────────────────────────────────");
-                    debug!("│ Status: {}", response.status());
-                    for (name, value) in response.headers() {
-                        if let Ok(val_str) = value.to_str() {
-                            debug!("│ {}: {}", name, val_str);
-                        }
-                    }
-                    debug!("└─────────────────────────────────────────────────────────");
 
                     response.handle_openai_response().await
                 }
@@ -1278,22 +1033,6 @@ impl Provider for OpenAIConnector {
                 lunaroute_core::template::substitute_headers(custom_headers, &mut template_ctx);
         }
 
-        // Log request headers at debug level
-        debug!("┌─────────────────────────────────────────────────────────");
-        debug!("│ OpenAI Streaming Request Headers");
-        debug!("├─────────────────────────────────────────────────────────");
-        debug!("│ Authorization: Bearer <api_key>");
-        debug!("│ Content-Type: application/json");
-        if let Some(ref org) = self.config.organization {
-            debug!("│ OpenAI-Organization: {}", org);
-        }
-
-        // Log custom headers with templates substituted
-        for (name, value) in &headers_to_apply {
-            debug!("│ {}: {}", name, value);
-        }
-        debug!("└─────────────────────────────────────────────────────────");
-
         let mut request_builder = self
             .client
             .post(format!("{}/chat/completions", self.config.base_url))
@@ -1315,18 +1054,6 @@ impl Provider for OpenAIConnector {
             .send()
             .await
             .map_err(EgressError::from)?;
-
-        // Log response headers at debug level
-        debug!("┌─────────────────────────────────────────────────────────");
-        debug!("│ OpenAI Streaming Response Headers");
-        debug!("├─────────────────────────────────────────────────────────");
-        debug!("│ Status: {}", response.status());
-        for (name, value) in response.headers() {
-            if let Ok(val_str) = value.to_str() {
-                debug!("│ {}: {}", name, val_str);
-            }
-        }
-        debug!("└─────────────────────────────────────────────────────────");
 
         if !response.status().is_success() {
             let status = response.status().as_u16();

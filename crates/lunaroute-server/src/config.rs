@@ -24,6 +24,12 @@ pub struct ServerConfig {
     #[serde(default = "default_port")]
     pub port: u16,
 
+    /// Client-facing HTTP(S) origin, independent of the local listening socket.
+    pub public_base_url: Option<String>,
+
+    #[serde(default)]
+    pub codex: lunaroute_egress::openai::CodexUpstreams,
+
     #[serde(default)]
     pub api_dialect: ApiDialect,
 
@@ -444,6 +450,8 @@ impl Default for ServerConfig {
         Self {
             host: default_host(),
             port: default_port(),
+            public_base_url: None,
+            codex: Default::default(),
             api_dialect: ApiDialect::default(),
             http_server: HttpServerSettings::default(),
             providers: ProvidersConfig::default(),
@@ -534,6 +542,27 @@ fn merge_http_client_env(provider: &mut ProviderSettings, prefix: &str) {
 }
 
 impl ServerConfig {
+    pub fn client_origin(&self) -> Result<String, &'static str> {
+        let fallback = format!("http://{}:{}", self.host, self.port);
+        let raw = self.public_base_url.as_deref().unwrap_or(&fallback);
+        let invalid = "public_base_url must be an HTTP(S) origin without credentials, path, query or fragment";
+        let url = reqwest::Url::parse(raw).map_err(|_| invalid)?;
+        if !matches!(url.scheme(), "http" | "https")
+            || url.path() != "/"
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.query().is_some()
+            || url.fragment().is_some()
+            || !url.host_str().is_some_and(|host| {
+                host.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || ".-_:[]".contains(c))
+            })
+        {
+            return Err(invalid);
+        }
+        Ok(url.origin().ascii_serialization())
+    }
+
     pub fn from_file(path: impl AsRef<Path>) -> Result<Self, Box<dyn std::error::Error>> {
         let path = path.as_ref();
         let contents = std::fs::read_to_string(path)?;
@@ -684,6 +713,10 @@ impl ServerConfig {
 
         if let Ok(val) = std::env::var("LUNAROUTE_HOST") {
             self.host = val;
+        }
+
+        if let Ok(url) = std::env::var("LUNAROUTE_PUBLIC_BASE_URL") {
+            self.public_base_url = Some(url);
         }
 
         // UI server settings
@@ -1392,5 +1425,37 @@ sonnet:
         let sonnet = &config.extra["sonnet"];
         assert_eq!(sonnet.provider_type.as_deref(), Some("anthropic"));
         assert_eq!(sonnet.model.as_deref(), Some("claude-sonnet-4-20250514"));
+    }
+
+    #[test]
+    fn public_origin_is_independent_of_upstream_and_listener() {
+        let mut config: ServerConfig = serde_yaml::from_str(
+            r#"
+public_base_url: "https://proxy.example.com:9443/"
+codex:
+  chatgpt_base_url: "http://127.0.0.1:1234/backend-api"
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            config.client_origin().unwrap(),
+            "https://proxy.example.com:9443"
+        );
+        assert_eq!(config.host, "127.0.0.1");
+        assert_eq!(config.port, 8081);
+        assert_eq!(
+            config.codex.chatgpt_base_url.as_deref(),
+            Some("http://127.0.0.1:1234/backend-api")
+        );
+        for invalid in [
+            "https://user:secret@example.com",
+            "https://example.com/path",
+            "https://example.com/?secret",
+            "http://bad;command",
+            "file:///tmp",
+        ] {
+            config.public_base_url = Some(invalid.to_owned());
+            assert!(config.client_origin().is_err());
+        }
     }
 }

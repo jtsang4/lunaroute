@@ -55,6 +55,8 @@ pub struct Metrics {
     pub tokens_completion: CounterVec,
     /// Total tokens used
     pub tokens_total: CounterVec,
+    pub tokens_cached: CounterVec,
+    pub tokens_reasoning: CounterVec,
 
     // Fallback metrics
     /// Fallback trigger count
@@ -254,6 +256,20 @@ impl Metrics {
             &["provider", "model"],
         )?;
 
+        let tokens_cached = CounterVec::new(
+            Opts::new(
+                "lunaroute_tokens_cached_total",
+                "Input tokens served from cache",
+            ),
+            &["provider", "model"],
+        )?;
+        let tokens_reasoning = CounterVec::new(
+            Opts::new(
+                "lunaroute_tokens_reasoning_total",
+                "Output tokens used for reasoning",
+            ),
+            &["provider", "model"],
+        )?;
         let tokens_total = CounterVec::new(
             Opts::new("lunaroute_tokens_total", "Total tokens used"),
             &["provider", "model"],
@@ -473,6 +489,8 @@ impl Metrics {
         registry.register(Box::new(tokens_prompt.clone()))?;
         registry.register(Box::new(tokens_completion.clone()))?;
         registry.register(Box::new(tokens_total.clone()))?;
+        registry.register(Box::new(tokens_cached.clone()))?;
+        registry.register(Box::new(tokens_reasoning.clone()))?;
         registry.register(Box::new(fallback_triggered.clone()))?;
         registry.register(Box::new(rate_limits_total.clone()))?;
         registry.register(Box::new(rate_limit_alternatives_used.clone()))?;
@@ -513,6 +531,8 @@ impl Metrics {
             tokens_prompt,
             tokens_completion,
             tokens_total,
+            tokens_cached,
+            tokens_reasoning,
             fallback_triggered,
             rate_limits_total,
             rate_limit_alternatives_used,
@@ -599,7 +619,7 @@ impl Metrics {
             .inc_by(completion_tokens as f64);
         self.tokens_total
             .with_label_values(&[provider, model])
-            .inc_by((prompt_tokens + completion_tokens) as f64);
+            .inc_by(prompt_tokens as f64 + completion_tokens as f64);
     }
 
     /// Record fallback trigger

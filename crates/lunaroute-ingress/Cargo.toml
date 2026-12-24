@@ -16,6 +16,9 @@ lunaroute-session = { path = "../lunaroute-session" }
 
 tokio = { workspace = true }
 axum = { workspace = true }
+hyper = { workspace = true }
+hyper-util = { workspace = true }
+tokio-tungstenite = { workspace = true }
 tower = { workspace = true }
 tower-http = { workspace = true }
 serde = { workspace = true }

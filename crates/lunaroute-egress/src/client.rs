@@ -73,6 +73,12 @@ impl Default for HttpClientConfig {
 
 /// Create a configured HTTP client with connection pooling
 pub fn create_client(config: &HttpClientConfig) -> Result<Client> {
+    Ok(client_builder(config)
+        .user_agent(&config.user_agent)
+        .build()?)
+}
+
+pub(crate) fn client_builder(config: &HttpClientConfig) -> ClientBuilder {
     debug!(
         "Creating HTTP client: timeout={}s, connect_timeout={}s, pool_max_idle={}, \
          pool_idle_timeout={}s, tcp_keepalive={}s, metrics_enabled={}",
@@ -93,7 +99,6 @@ pub fn create_client(config: &HttpClientConfig) -> Result<Client> {
         // Without this, connections sit in pool forever and get closed by server,
         // causing "stuck" requests when client tries to reuse dead connections.
         .pool_idle_timeout(Duration::from_secs(config.pool_idle_timeout_secs))
-        .user_agent(&config.user_agent)
         // Use rustls for TLS (no openssl dependency)
         .use_rustls_tls()
         // TCP keep-alive prevents firewall/load balancer timeouts during long requests
@@ -104,9 +109,6 @@ pub fn create_client(config: &HttpClientConfig) -> Result<Client> {
         .no_brotli()
         .no_deflate()
         .no_zstd()
-        // Build the client
-        .build()
-        .map_err(|e| EgressError::ConfigError(format!("Failed to create HTTP client: {}", e)))
 }
 
 /// Retry policy for transient errors

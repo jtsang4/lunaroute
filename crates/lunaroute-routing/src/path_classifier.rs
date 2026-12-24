@@ -38,6 +38,11 @@ impl PathClassifier {
             "/v1/chat/completions".to_string(),
             "/v1/messages".to_string(),
             "/v1/models".to_string(),
+            "/models".to_string(),
+            "/responses".to_string(),
+            "/v1/responses".to_string(),
+            "/oauth/token".to_string(),
+            "/oauth/revoke".to_string(),
             "/healthz".to_string(),
             "/readyz".to_string(),
             "/metrics".to_string(),
@@ -70,7 +75,7 @@ impl PathClassifier {
     /// assert!(classifier.should_bypass("/v1/audio/transcriptions"));
     /// ```
     pub fn should_bypass(&self, path: &str) -> bool {
-        self.bypass_enabled && !self.intercepted_paths.contains(path)
+        self.bypass_enabled && !self.is_intercepted(path)
     }
 
     /// Check if a path is in the intercepted list
@@ -78,6 +83,10 @@ impl PathClassifier {
     /// Returns `true` if the path should use the routing engine
     pub fn is_intercepted(&self, path: &str) -> bool {
         self.intercepted_paths.contains(path)
+            || path == "/backend-api"
+            || path.starts_with("/backend-api/")
+            || path.starts_with("/responses/")
+            || path.starts_with("/v1/responses/")
     }
 
     /// Check if bypass is enabled
@@ -164,7 +173,8 @@ mod tests {
         let classifier = PathClassifier::new(true);
         let paths = classifier.intercepted_paths();
 
-        assert_eq!(paths.len(), 6);
+        assert!(classifier.is_intercepted("/backend-api/codex/responses"));
+        assert!(classifier.is_intercepted("/responses/compact"));
         assert!(paths.contains(&"/v1/chat/completions".to_string()));
         assert!(paths.contains(&"/v1/messages".to_string()));
         assert!(paths.contains(&"/v1/models".to_string()));

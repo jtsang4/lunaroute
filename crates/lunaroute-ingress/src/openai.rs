@@ -1,5 +1,7 @@
 //! OpenAI ingress adapter
 
+use crate::responses;
+
 use crate::{
     bypass::forwardable_headers,
     types::{IngressError, IngressResult},
@@ -34,14 +36,6 @@ const MAX_TOOL_ARGS_SIZE: usize = 1_000_000;
 
 /// Maximum number of SSE events to collect for async parsing (prevents OOM on very long streams)
 const MAX_COLLECTED_EVENTS: usize = 10_000;
-
-/// SSE data consumed by the Responses WebSocket bridge and HTTP observations.
-/// Native HTTP forwarding carries the original response bytes independently.
-#[derive(Debug, Clone)]
-pub(crate) struct SseEvent {
-    pub event: String,
-    pub data: String,
-}
 
 /// Detect if a tool result content indicates an error using keyword heuristics.
 /// OpenAI doesn't have an explicit is_error field, so we use pattern matching.
@@ -910,1075 +904,229 @@ struct ModelObject {
     owned_by: String,
 }
 
-/// Decode Responses SSE events for the WebSocket bridge and session observations.
-/// HTTP clients receive the upstream bytes through an independent stream.
-pub(crate) async fn responses_sse_stream(
-    state: Arc<OpenAIPassthroughState>,
-    headers: axum::http::HeaderMap,
-    body: axum::body::Bytes,
-) -> Result<futures::stream::BoxStream<'static, Result<SseEvent, IngressError>>, IngressError> {
-    responses_stream_inner(state, headers, body, None, false)
-        .await
-        .map(|(_, events)| events)
-}
-
-async fn responses_stream_inner(
-    state: Arc<OpenAIPassthroughState>,
-    headers: axum::http::HeaderMap,
-    body: axum::body::Bytes,
-    query: Option<&str>,
-    raw_http: bool,
-) -> Result<
-    (
-        Option<Response>,
-        futures::stream::BoxStream<'static, Result<SseEvent, IngressError>>,
-    ),
-    IngressError,
-> {
-    let start_time = std::time::Instant::now();
-
-    // Extract user-agent from headers for session tracking
-    let user_agent = headers
-        .get(axum::http::header::USER_AGENT)
-        .and_then(|v| v.to_str().ok())
-        .map(|s| {
-            if s.len() > 255 {
-                s.chars().take(255).collect()
-            } else {
-                s.to_string()
-            }
-        });
-
-    let client_session_id = headers
-        .get("session_id")
-        .or_else(|| headers.get("session-id"))
-        .or_else(|| headers.get("x-session-id"))
-        .and_then(|value| value.to_str().ok())
-        .map(str::to_string);
-    let mut passthrough_headers = forwardable_headers(&headers);
-    passthrough_headers.remove("host");
-
-    // Parse body to extract metadata for session recording
-    let (model, req_json) = if let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(&body) {
-        let model = parsed
-            .get("model")
-            .and_then(|v| v.as_str())
-            .unwrap_or("unknown")
-            .to_string();
-        (model, Some(parsed))
-    } else {
-        ("unknown".to_string(), None)
-    };
-
-    let before_provider = std::time::Instant::now();
-    let pre_provider_overhead = before_provider.duration_since(start_time);
-
-    // Use client-provided session ID if available, otherwise generate new one
-    let recording_session_id = if state.session_store.is_some() {
-        Some(client_session_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string()))
-    } else {
-        None
-    };
-
-    let recording_request_id = if state.session_store.is_some() {
-        Some(uuid::Uuid::new_v4().to_string())
-    } else {
-        None
-    };
-
-    // Start session recording if enabled (using async events)
-    if let (Some(session_store), Some(session_id), Some(request_id), Some(req)) = (
-        &state.session_store,
-        &recording_session_id,
-        &recording_request_id,
-        &req_json,
-    ) {
-        use lunaroute_session::{SessionEvent, events::SessionMetadata as V2Metadata};
-
-        // Enqueue Started before spawning dependent events. SessionStore writes
-        // are non-blocking, and preserving this order prevents orphan rows.
-        let event = serde_json::to_value(SessionEvent::Started {
-            session_id: session_id.clone(),
-            request_id: request_id.clone(),
-            timestamp: chrono::Utc::now(),
-            model_requested: model.clone(),
-            provider: "openai".to_string(),
-            listener: "openai".to_string(),
-            is_streaming: true,
-            metadata: V2Metadata {
-                client_ip: None,
-                user_agent: user_agent.clone(),
-                api_version: None,
-                request_headers: Default::default(),
-                session_tags: vec![],
-            },
-        })
-        .ok();
-        if let Some(event) = event {
-            let _ = session_store.write_event(None, event).await;
-        }
-
-        // Record RequestRecorded event asynchronously
-        use lunaroute_session::events::RequestStats;
-
-        // Extract request text from messages or prompt (best effort)
-        let request_text = req
-            .get("messages")
-            .and_then(|m| m.as_array())
-            .and_then(|msgs| msgs.last())
-            .and_then(|msg| msg.get("content"))
-            .and_then(|c| c.as_str())
-            .or_else(|| req.get("prompt").and_then(|p| p.as_str()))
-            .unwrap_or("")
-            .to_string();
-
-        let message_count = req
-            .get("messages")
-            .and_then(|m| m.as_array())
-            .map(|a| a.len())
-            .unwrap_or(0);
-
-        let has_system_prompt = req
-            .get("messages")
-            .and_then(|m| m.as_array())
-            .and_then(|msgs| msgs.first())
-            .and_then(|msg| msg.get("role").and_then(|r| r.as_str()))
-            .map(|role| role == "system")
-            .unwrap_or(false);
-
-        let has_tools = req.get("tools").is_some();
-        let tool_count = req
-            .get("tools")
-            .and_then(|t| t.as_array())
-            .map(|a| a.len())
-            .unwrap_or(0);
-
-        let store_clone = session_store.clone();
-        let session_id_clone = session_id.clone();
-        let request_id_clone = request_id.clone();
-        let req_size = body.len();
-        let req_clone = req.clone();
-        let tool_call_mapper_clone = state.tool_call_mapper.clone();
-        tokio::spawn(async move {
-            let event = SessionEvent::RequestRecorded {
-                session_id: session_id_clone.clone(),
-                request_id: request_id_clone.clone(),
-                timestamp: chrono::Utc::now(),
-                request_text,
-                request_json: req_clone.clone(),
-                estimated_tokens: 0,
-                stats: RequestStats {
-                    pre_processing_ms: pre_provider_overhead.as_secs_f64() * 1000.0,
-                    request_size_bytes: req_size,
-                    message_count,
-                    has_system_prompt,
-                    has_tools,
-                    tool_count,
-                },
-            };
-            if let Ok(json) = serde_json::to_value(event) {
-                let _ = store_clone.write_event(None, json).await;
-            }
-
-            // Extract and record tool results from request body
-            let input_array = req_clone.get("input").or_else(|| req_clone.get("messages"));
-
-            if let Some(messages) = input_array.and_then(|m| m.as_array()) {
-                for message in messages {
-                    let mut tool_call_id: Option<&str> = None;
-                    let mut output_content: Option<&str> = None;
-                    let mut exit_code: Option<i64> = None;
-
-                    if let Some(msg_type) = message.get("type").and_then(|t| t.as_str())
-                        && msg_type == "function_call_output"
-                    {
-                        tool_call_id = message.get("call_id").and_then(|id| id.as_str());
-                        output_content = message.get("output").and_then(|o| o.as_str());
-
-                        if let Some(output) = output_content
-                            && output.starts_with("Exit code: ")
-                            && let Some(code_str) = output
-                                .lines()
-                                .next()
-                                .and_then(|line| line.strip_prefix("Exit code: "))
-                        {
-                            exit_code = code_str.trim().parse::<i64>().ok();
-                        }
-                    }
-
-                    if tool_call_id.is_none()
-                        && let Some(role) = message.get("role").and_then(|r| r.as_str())
-                        && role == "tool"
-                    {
-                        tool_call_id = message.get("tool_call_id").and_then(|id| id.as_str());
-                        output_content = message.get("content").and_then(|c| c.as_str());
-                        exit_code = message.get("exit_code").and_then(|e| e.as_i64());
-                    }
-
-                    if let Some(call_id) = tool_call_id {
-                        let success = exit_code.map(|code| code == 0);
-
-                        let tool_name = tool_call_mapper_clone
-                            .lookup(call_id)
-                            .unwrap_or_else(|| "unknown".to_string());
-
-                        let output_size = output_content.map(|c| c.len()).unwrap_or(0);
-                        let tool_result_event = SessionEvent::ToolCallRecorded {
-                            session_id: session_id_clone.clone(),
-                            request_id: request_id_clone.clone(),
-                            timestamp: chrono::Utc::now(),
-                            tool_name,
-                            tool_call_id: call_id.to_string(),
-                            execution_time_ms: None,
-                            input_size_bytes: 0,
-                            output_size_bytes: Some(output_size),
-                            success,
-                            tool_arguments: None,
-                        };
-
-                        if let Ok(json) = serde_json::to_value(tool_result_event) {
-                            let _ = store_clone.write_event(None, json).await;
-                        }
-                    }
-                }
-            }
-        });
-    }
-
-    // Handle streaming passthrough for responses endpoint - pass raw bytes
-    let stream_response = match state
-        .connector
-        .passthrough_response("responses", body, passthrough_headers, query)
-        .await
-    {
-        Ok(response) => response,
-        Err(e) => {
-            // Record error in session if recording is enabled
-            if let (Some(session_store), Some(session_id), Some(request_id)) = (
-                &state.session_store,
-                &recording_session_id,
-                &recording_request_id,
-            ) {
-                use lunaroute_session::{SessionEvent, events::FinalSessionStats};
-
-                // Record error asynchronously
-                let store_clone = session_store.clone();
-                let session_id_clone = session_id.clone();
-                let request_id_clone = request_id.clone();
-                let error_msg = e.to_string();
-                let start_clone = start_time;
-                tokio::spawn(async move {
-                    let duration = start_clone.elapsed();
-                    let event = SessionEvent::Completed {
-                        session_id: session_id_clone.clone(),
-                        request_id: request_id_clone,
-                        timestamp: chrono::Utc::now(),
-                        success: false,
-                        error: Some(error_msg),
-                        finish_reason: Some("error".to_string()),
-                        final_stats: Box::new(FinalSessionStats {
-                            total_duration_ms: duration.as_millis() as u64,
-                            provider_time_ms: 0,
-                            proxy_overhead_ms: duration.as_millis() as f64,
-                            total_tokens: Default::default(),
-                            tool_summary: Default::default(),
-                            performance: Default::default(),
-                            streaming_stats: None,
-                            estimated_cost: None,
-                        }),
-                    };
-                    if let Ok(json) = serde_json::to_value(event) {
-                        let _ = store_clone.write_event(None, json).await;
-                    }
-                });
-            }
-
-            return Err(IngressError::ProviderError(e.to_string()));
-        }
-    };
-
-    if !raw_http && !stream_response.status().is_success() {
-        let status = stream_response.status().as_u16();
-        let bytes = stream_response
-            .bytes()
-            .await
-            .map_err(|error| IngressError::ProviderError(error.to_string()))?;
-        let body = serde_json::from_slice(&bytes).unwrap_or_else(|_| {
-            serde_json::json!({
-                "error":{"message":String::from_utf8_lossy(&bytes)}
-            })
-        });
-        return Err(IngressError::ProviderErrorResponse { status, body });
-    }
-    let (http_response, observed) = if raw_http {
-        let status = stream_response.status();
-        let headers = forwardable_headers(stream_response.headers());
-        let (forwarded, observed) =
-            crate::async_stream_parser::observe_bytes(stream_response.bytes_stream().boxed());
-        let mut response = Response::new(axum::body::Body::from_stream(forwarded));
-        *response.status_mut() = status;
-        *response.headers_mut() = headers;
-        (Some(response), observed)
-    } else {
-        (
-            None,
-            stream_response
-                .bytes_stream()
-                .map(|chunk| chunk.map_err(|error| std::io::Error::other(error.to_string())))
-                .boxed(),
-        )
-    };
-    let sse_stream = eventsource_stream::EventStream::new(observed);
-
-    // Track token data and model from streaming events
-    use std::sync::{Arc as StdArc, Mutex};
-
-    #[derive(Default, Clone)]
-    struct StreamingStats {
-        prompt_tokens: u64,
-        completion_tokens: u64,
-        total_tokens: u64,
-        model_used: Option<String>,
-        finish_reason: Option<String>,
-        response_size_bytes: usize,
-        stats_emitted: bool,
-        // Tool call tracking for Responses API
-        tool_calls: std::collections::HashMap<String, (String, String)>, // id -> (name, arguments)
-    }
-
-    let stats = StdArc::new(Mutex::new(StreamingStats {
-        model_used: Some(model.clone()),
-        ..Default::default()
-    }));
-    let stats_clone = stats.clone();
-
-    // Clone session recording info for use in stream
-    let session_store_clone = state.session_store.clone();
-    let session_id_clone = recording_session_id.clone();
-    let request_id_clone = recording_request_id.clone();
-    let start_time_clone = start_time;
-    let user_agent_clone = user_agent.clone();
-    let tool_call_mapper_clone = state.tool_call_mapper.clone();
-
-    let mapped_stream = sse_stream.filter_map(move |result| {
-        // Clone Arc-wrapped values before async move
-        let stats_for_async = stats_clone.clone();
-        let session_store_for_async = session_store_clone.clone();
-        let session_id_for_async = session_id_clone.clone();
-        let request_id_for_async = request_id_clone.clone();
-        let user_agent_for_async = user_agent_clone.clone();
-        let start_time_for_async = start_time_clone;
-        let tool_call_mapper_for_async = tool_call_mapper_clone.clone();
-
-        async move {
-            match &result {
-                Ok(event) => {
-                    // Try to parse event data as JSON to extract usage stats
-                    if let Ok(json) = serde_json::from_str::<serde_json::Value>(&event.data) {
-                        // Debug log to see event type and structure
-                        if !event.event.is_empty() {
-                            tracing::debug!("SSE event type: {}", event.event);
-                        }
-                        if let Some(response_type) = json.get("type").and_then(|t| t.as_str()) {
-                            tracing::debug!("Response type: {}", response_type);
-                        }
-
-                        let mut stats_guard = stats_for_async.lock().unwrap();
-
-                        // Extract tool calls from Responses API events
-                        if let Some(response_type) = json.get("type").and_then(|t| t.as_str()) {
-                            match response_type {
-                                // When a function_call output item is added, extract call_id and name
-                                "response.output_item.added" => {
-                                    if let Some(item) = json.get("item")
-                                        && let Some("function_call") =
-                                            item.get("type").and_then(|t| t.as_str())
-                                        && let (Some(call_id), Some(name)) = (
-                                            item.get("call_id").and_then(|id| id.as_str()),
-                                            item.get("name").and_then(|n| n.as_str()),
-                                        )
-                                    {
-                                        // Initialize tool call entry with name
-                                        stats_guard.tool_calls.insert(
-                                            call_id.to_string(),
-                                            (name.to_string(), String::new()),
-                                        );
-                                    }
-                                }
-                                // Accumulate function call arguments
-                                "response.function_call_arguments.delta" => {
-                                    if let (Some(call_id), Some(arguments)) = (
-                                        json.get("call_id").and_then(|id| id.as_str()),
-                                        json.get("arguments").and_then(|a| a.as_str()),
-                                    ) && let Some(entry) =
-                                        stats_guard.tool_calls.get_mut(call_id)
-                                    {
-                                        entry.1.push_str(arguments);
-                                    }
-                                }
-                                _ => {}
-                            }
-                        }
-
-                        // Extract usage data if present (check both top-level and nested in response)
-                        let usage = json
-                            .get("usage")
-                            .or_else(|| json.get("response").and_then(|r| r.get("usage")));
-
-                        if let Some(usage) = usage {
-                            tracing::debug!("Found usage data in SSE event: {:?}", usage);
-                            // Responses API uses "input_tokens" and "output_tokens"
-                            // Chat Completions API uses "prompt_tokens" and "completion_tokens"
-                            stats_guard.prompt_tokens = usage
-                                .get("input_tokens")
-                                .or_else(|| usage.get("prompt_tokens"))
-                                .and_then(|t| t.as_u64())
-                                .unwrap_or(0);
-                            stats_guard.completion_tokens = usage
-                                .get("output_tokens")
-                                .or_else(|| usage.get("completion_tokens"))
-                                .and_then(|t| t.as_u64())
-                                .unwrap_or(0);
-                            stats_guard.total_tokens = usage
-                                .get("total_tokens")
-                                .and_then(|t| t.as_u64())
-                                .unwrap_or(0);
-
-                            // Emit events when we receive usage data (only once)
-                            if !stats_guard.stats_emitted
-                                && (stats_guard.prompt_tokens > 0
-                                    || stats_guard.completion_tokens > 0)
-                            {
-                                stats_guard.stats_emitted = true;
-
-                                // Clone data for async task
-                                let session_store_task = session_store_for_async.clone();
-                                let session_id_task = session_id_for_async.clone();
-                                let request_id_task = request_id_for_async.clone();
-                                let start_time_task = start_time_for_async;
-                                let user_agent_task = user_agent_for_async.clone();
-                                let prompt_tokens = stats_guard.prompt_tokens;
-                                let completion_tokens = stats_guard.completion_tokens;
-                                let total_tokens = stats_guard.total_tokens;
-                                let model_used = stats_guard.model_used.clone();
-                                let finish_reason = stats_guard.finish_reason.clone();
-                                let response_size = stats_guard.response_size_bytes;
-                                let tool_calls = stats_guard.tool_calls.clone();
-                                let tool_call_mapper = tool_call_mapper_for_async.clone();
-
-                                // Emit events asynchronously
-                                if let (Some(store), Some(sid), Some(rid)) =
-                                    (session_store_task, session_id_task, request_id_task)
-                                {
-                                    tokio::spawn(async move {
-                                        use lunaroute_session::{
-                                            SessionEvent,
-                                            events::{FinalSessionStats, TokenTotals},
-                                        };
-
-                                        // Emit StatsUpdated event
-                                        let token_updates = Some(TokenTotals {
-                                            total_input: prompt_tokens,
-                                            total_output: completion_tokens,
-                                            total_thinking: 0,
-                                            total_reasoning: 0,
-                                            total_cached: 0,
-                                            total_cache_read: 0,
-                                            total_cache_creation: 0,
-                                            total_audio_input: 0,
-                                            total_audio_output: 0,
-                                            grand_total: total_tokens,
-                                            by_model: Default::default(),
-                                        });
-
-                                        let stats_event = SessionEvent::StatsUpdated {
-                                            session_id: sid.clone(),
-                                            request_id: rid.clone(),
-                                            timestamp: chrono::Utc::now(),
-                                            token_updates,
-                                            tool_call_updates: None,
-                                            model_used: model_used.clone(),
-                                            response_size_bytes: response_size,
-                                            content_blocks: 1,
-                                            has_refusal: false,
-                                            user_agent: user_agent_task.clone(),
-                                        };
-
-                                        if let Ok(json) = serde_json::to_value(stats_event) {
-                                            let _ = store.write_event(None, json).await;
-                                        }
-
-                                        // Record and emit tool calls
-                                        for (tool_call_id, (tool_name, tool_arguments)) in
-                                            tool_calls
-                                        {
-                                            // Record to mapper for later lookup
-                                            tool_call_mapper.record_call(
-                                                tool_call_id.clone(),
-                                                tool_name.clone(),
-                                            );
-
-                                            // Emit ToolCallRecorded event
-                                            let input_size = tool_arguments.len();
-                                            let tool_call_event = SessionEvent::ToolCallRecorded {
-                                                session_id: sid.clone(),
-                                                request_id: rid.clone(),
-                                                timestamp: chrono::Utc::now(),
-                                                tool_name,
-                                                tool_call_id,
-                                                execution_time_ms: None,
-                                                input_size_bytes: input_size,
-                                                output_size_bytes: None,
-                                                success: None,
-                                                tool_arguments: Some(tool_arguments),
-                                            };
-
-                                            if let Ok(json) = serde_json::to_value(tool_call_event)
-                                            {
-                                                let _ = store.write_event(None, json).await;
-                                            }
-                                        }
-
-                                        // Emit Completed event
-                                        let duration = start_time_task.elapsed();
-                                        let completed_event = SessionEvent::Completed {
-                                            session_id: sid,
-                                            request_id: rid,
-                                            timestamp: chrono::Utc::now(),
-                                            success: true,
-                                            error: None,
-                                            finish_reason,
-                                            final_stats: Box::new(FinalSessionStats {
-                                                total_duration_ms: duration.as_millis() as u64,
-                                                provider_time_ms: duration.as_millis() as u64,
-                                                proxy_overhead_ms: 0.0,
-                                                total_tokens: TokenTotals {
-                                                    total_input: prompt_tokens,
-                                                    total_output: completion_tokens,
-                                                    total_thinking: 0,
-                                                    total_reasoning: 0,
-                                                    total_cached: 0,
-                                                    total_cache_read: 0,
-                                                    total_cache_creation: 0,
-                                                    total_audio_input: 0,
-                                                    total_audio_output: 0,
-                                                    grand_total: total_tokens,
-                                                    by_model: Default::default(),
-                                                },
-                                                tool_summary: Default::default(),
-                                                performance: Default::default(),
-                                                streaming_stats: None,
-                                                estimated_cost: None,
-                                            }),
-                                        };
-
-                                        if let Ok(json) = serde_json::to_value(completed_event) {
-                                            let _ = store.write_event(None, json).await;
-                                        }
-                                    });
-                                }
-                            }
-                        }
-
-                        // Extract model if present
-                        if let Some(model) = json.get("model").and_then(|m| m.as_str()) {
-                            stats_guard.model_used = Some(model.to_string());
-                        }
-
-                        // Extract finish_reason if present
-                        if let Some(choices) = json.get("choices").and_then(|c| c.as_array())
-                            && let Some(choice) = choices.first()
-                            && let Some(finish_reason) =
-                                choice.get("finish_reason").and_then(|fr| fr.as_str())
-                            && finish_reason != "null"
-                            && !finish_reason.is_empty()
-                        {
-                            stats_guard.finish_reason = Some(finish_reason.to_string());
-                        }
-
-                        // Track response size
-                        stats_guard.response_size_bytes += event.data.len();
-                    }
-                }
-                Err(e) => {
-                    tracing::error!("Stream error: {}", e);
-                }
-            }
-
-            // Pass through all events unchanged
-            match result {
-                Ok(event) => Some(Ok::<SseEvent, IngressError>(SseEvent {
-                    event: event.event,
-                    data: event.data,
-                })),
-                Err(e) => Some(Ok::<SseEvent, IngressError>(SseEvent {
-                    event: String::new(),
-                    data: format!("error: {e}"),
-                })),
-            }
-        }
-    });
-
-    Ok((http_response, mapped_stream.boxed()))
-}
-
-/// Passthrough handler for /v1/responses endpoint (OpenAI Responses API)
-/// Takes raw bytes, sends directly to OpenAI, returns raw response
-async fn responses_passthrough(
+/// Forward a native Responses, models, backend or OAuth request. Only inference
+/// requests have an observer. OAuth payloads never enter the recording pipeline.
+async fn native_passthrough(
     State(state): State<Arc<OpenAIPassthroughState>>,
-    headers: axum::http::HeaderMap,
-    RawQuery(query): RawQuery,
-    body: axum::body::Bytes,
-) -> Result<Response, IngressError> {
-    let start_time = std::time::Instant::now();
-    tracing::debug!("OpenAI Responses API passthrough mode");
+    req: axum::extract::Request,
+) -> Response {
+    use crate::bypass::openai_target;
+    use axum::{extract::FromRequest, http::StatusCode};
 
-    // Extract user-agent from headers for session tracking
-    // Truncate to 255 chars to prevent database issues with extremely long user agents
-    let user_agent = headers
-        .get(axum::http::header::USER_AGENT)
-        .and_then(|v| v.to_str().ok())
-        .map(|s| {
-            if s.len() > 255 {
-                s.chars().take(255).collect()
-            } else {
-                s.to_string()
-            }
-        });
-
-    let client_session_id = headers
-        .get("session_id")
-        .or_else(|| headers.get("session-id"))
-        .or_else(|| headers.get("x-session-id"))
-        .and_then(|value| value.to_str().ok())
-        .map(str::to_string);
-    let mut passthrough_headers = forwardable_headers(&headers);
-    passthrough_headers.remove("host");
-
-    // Parse body to extract metadata for session recording
-    let (is_streaming, model, req_json) =
-        if let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(&body) {
-            let stream = parsed
-                .get("stream")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            let model = parsed
-                .get("model")
-                .and_then(|v| v.as_str())
-                .unwrap_or("unknown")
-                .to_string();
-
-            (stream, model, Some(parsed))
-        } else {
-            (true, "unknown".to_string(), None)
-        };
-
-    let before_provider = std::time::Instant::now();
-    let pre_provider_overhead = before_provider.duration_since(start_time);
-
-    // Use client-provided session ID if available, otherwise generate new one
-    let recording_session_id = if state.session_store.is_some() {
-        Some(client_session_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string()))
-    } else {
-        None
-    };
-
-    let recording_request_id = if state.session_store.is_some() {
-        Some(uuid::Uuid::new_v4().to_string())
-    } else {
-        None
-    };
-
-    // Start session recording if enabled (using async events).
-    // For streaming, session recording is handled inside responses_sse_stream.
-    if !is_streaming
-        && let (Some(session_store), Some(session_id), Some(request_id), Some(req)) = (
-            &state.session_store,
-            &recording_session_id,
-            &recording_request_id,
-            &req_json,
-        )
-    {
-        use lunaroute_session::{SessionEvent, events::SessionMetadata as V2Metadata};
-
-        // Enqueue Started before spawning dependent events.
-        let event = serde_json::to_value(SessionEvent::Started {
-            session_id: session_id.clone(),
-            request_id: request_id.clone(),
-            timestamp: chrono::Utc::now(),
-            model_requested: model.clone(),
-            provider: "openai".to_string(),
-            listener: "openai".to_string(),
-            is_streaming,
-            metadata: V2Metadata {
-                client_ip: None,
-                user_agent: user_agent.clone(),
-                api_version: None,
-                request_headers: Default::default(),
-                session_tags: vec![],
-            },
-        })
-        .ok();
-        if let Some(event) = event {
-            let _ = session_store.write_event(None, event).await;
-        }
-
-        // Record RequestRecorded event asynchronously
-        use lunaroute_session::events::RequestStats;
-
-        // Extract request text from messages or prompt (best effort)
-        let request_text = req
-            .get("messages")
-            .and_then(|m| m.as_array())
-            .and_then(|msgs| msgs.last())
-            .and_then(|msg| msg.get("content"))
-            .and_then(|c| c.as_str())
-            .or_else(|| req.get("prompt").and_then(|p| p.as_str()))
-            .unwrap_or("")
-            .to_string();
-
-        let message_count = req
-            .get("messages")
-            .and_then(|m| m.as_array())
-            .map(|a| a.len())
-            .unwrap_or(0);
-
-        let has_system_prompt = req
-            .get("messages")
-            .and_then(|m| m.as_array())
-            .and_then(|msgs| msgs.first())
-            .and_then(|msg| msg.get("role").and_then(|r| r.as_str()))
-            .map(|role| role == "system")
-            .unwrap_or(false);
-
-        let has_tools = req.get("tools").is_some();
-        let tool_count = req
-            .get("tools")
-            .and_then(|t| t.as_array())
-            .map(|a| a.len())
-            .unwrap_or(0);
-
-        let store_clone = session_store.clone();
-        let session_id_clone = session_id.clone();
-        let request_id_clone = request_id.clone();
-        let req_size = body.len();
-        let req_clone = req.clone();
-        let tool_call_mapper_clone = state.tool_call_mapper.clone();
-        tokio::spawn(async move {
-            let event = SessionEvent::RequestRecorded {
-                session_id: session_id_clone.clone(),
-                request_id: request_id_clone.clone(),
-                timestamp: chrono::Utc::now(),
-                request_text,
-                request_json: req_clone.clone(),
-                estimated_tokens: 0,
-                stats: RequestStats {
-                    pre_processing_ms: pre_provider_overhead.as_secs_f64() * 1000.0,
-                    request_size_bytes: req_size,
-                    message_count,
-                    has_system_prompt,
-                    has_tools,
-                    tool_count,
-                },
-            };
-            if let Ok(json) = serde_json::to_value(event) {
-                let _ = store_clone.write_event(None, json).await;
-            }
-
-            // Extract and record tool results from request body
-            // Check both "messages" array (chat completions) and "input" array (Responses API)
-            let input_array = req_clone.get("input").or_else(|| req_clone.get("messages"));
-
-            if let Some(messages) = input_array.and_then(|m| m.as_array()) {
-                for message in messages {
-                    // Look for tool result messages in different formats
-                    let mut tool_call_id: Option<&str> = None;
-                    let mut output_content: Option<&str> = None;
-                    let mut exit_code: Option<i64> = None;
-
-                    // Check for Responses API format: type="function_call_output"
-                    if let Some(msg_type) = message.get("type").and_then(|t| t.as_str())
-                        && msg_type == "function_call_output"
-                    {
-                        tool_call_id = message.get("call_id").and_then(|id| id.as_str());
-                        output_content = message.get("output").and_then(|o| o.as_str());
-
-                        // Try to parse exit code from output string
-                        if let Some(output) = output_content
-                            && output.starts_with("Exit code: ")
-                            && let Some(code_str) = output
-                                .lines()
-                                .next()
-                                .and_then(|line| line.strip_prefix("Exit code: "))
-                        {
-                            exit_code = code_str.trim().parse::<i64>().ok();
-                        }
-                    }
-
-                    // Check for Chat Completions format: role="tool"
-                    if tool_call_id.is_none()
-                        && let Some(role) = message.get("role").and_then(|r| r.as_str())
-                        && role == "tool"
-                    {
-                        tool_call_id = message.get("tool_call_id").and_then(|id| id.as_str());
-                        output_content = message.get("content").and_then(|c| c.as_str());
-                        exit_code = message.get("exit_code").and_then(|e| e.as_i64());
-                    }
-
-                    // If we found a tool result, record it
-                    if let Some(call_id) = tool_call_id {
-                        let success = exit_code.map(|code| code == 0);
-
-                        // Get tool name from mapper
-                        let tool_name = tool_call_mapper_clone
-                            .lookup(call_id)
-                            .unwrap_or_else(|| "unknown".to_string());
-
-                        tracing::debug!(
-                            "Found tool result in request: tool_call_id={}, tool_name={}, exit_code={:?}, success={:?}",
-                            call_id,
-                            tool_name,
-                            exit_code,
-                            success
-                        );
-
-                        // Emit ToolCallRecorded event with result info
-                        let output_size = output_content.map(|c| c.len()).unwrap_or(0);
-                        let tool_result_event = SessionEvent::ToolCallRecorded {
-                            session_id: session_id_clone.clone(),
-                            request_id: request_id_clone.clone(),
-                            timestamp: chrono::Utc::now(),
-                            tool_name,
-                            tool_call_id: call_id.to_string(),
-                            execution_time_ms: None,
-                            input_size_bytes: 0,
-                            output_size_bytes: Some(output_size),
-                            success,
-                            tool_arguments: None,
-                        };
-
-                        if let Ok(json) = serde_json::to_value(tool_result_event) {
-                            let _ = store_clone.write_event(None, json).await;
-                        }
-                    }
-                }
-            }
-        });
+    if req.method() == axum::http::Method::GET && req.headers().contains_key("upgrade") {
+        return crate::responses_ws::responses_ws_handler(State(state), req).await;
     }
-
-    if is_streaming {
-        let (response, events) =
-            responses_stream_inner(state, headers, body, query.as_deref(), true).await?;
-        tokio::spawn(async move {
-            events.for_each(|_| futures::future::ready(())).await;
-        });
-        response.ok_or_else(|| IngressError::Internal("Missing HTTP response".into()))
+    let start = std::time::Instant::now();
+    let method = req.method().clone();
+    let uri = req.uri().clone();
+    let headers = req.headers().clone();
+    let connector = &state.connector;
+    let (target, suffix) = match openai_target(&uri, &headers, connector.codex_auth_enabled()) {
+        Ok(route) => route,
+        Err(error) => return error.into_response(),
+    };
+    let inference = method == axum::http::Method::POST
+        && matches!(
+            suffix.split('?').next(),
+            Some("/responses" | "/responses/compact")
+        );
+    let observe = inference
+        && (state.session_store.is_some()
+            || state.metrics.is_some()
+            || state.stats_tracker.is_some());
+    let request =
+        connector.native_request(target, method, suffix, forwardable_headers(&headers), false);
+    let Ok(request) = request else {
+        return StatusCode::BAD_GATEWAY.into_response();
+    };
+    let body = match bytes::Bytes::from_request(req, &state).await {
+        Ok(body) => body,
+        Err(rejection) => return rejection.into_response(),
+    };
+    let request_size = body.len();
+    let payload = if observe && body.len() <= MAX_OBSERVATION {
+        Some(body.clone())
     } else {
-        // Send directly to OpenAI API (non-streaming) - pass raw bytes
-        match state
-            .connector
-            .passthrough_response("responses", body, passthrough_headers, query.as_deref())
-            .await
-        {
-            Ok(upstream) => {
-                let status = upstream.status();
-                let response_headers = forwardable_headers(upstream.headers());
-                let bytes = upstream
-                    .bytes()
-                    .await
-                    .map_err(|error| IngressError::ProviderError(error.to_string()))?;
-                let response =
-                    serde_json::from_slice::<serde_json::Value>(&bytes).unwrap_or_default();
-                // Record successful response if recording is enabled
-                if let (Some(session_store), Some(session_id), Some(request_id)) = (
-                    &state.session_store,
-                    &recording_session_id,
-                    &recording_request_id,
-                ) {
-                    use lunaroute_session::{SessionEvent, events::FinalSessionStats};
-
-                    // Extract model_used and usage stats from response
-                    let model_used = response
-                        .get("model")
-                        .and_then(|m| m.as_str())
-                        .map(|s| s.to_string());
-
-                    // Extract token counts from usage object
-                    let usage = response.get("usage");
-                    let prompt_tokens = usage
-                        .and_then(|u| u.get("prompt_tokens"))
-                        .and_then(|t| t.as_u64())
-                        .unwrap_or(0);
-                    let completion_tokens = usage
-                        .and_then(|u| u.get("completion_tokens"))
-                        .and_then(|t| t.as_u64())
-                        .unwrap_or(0);
-                    let total_tokens = usage
-                        .and_then(|u| u.get("total_tokens"))
-                        .and_then(|t| t.as_u64())
-                        .unwrap_or(0);
-
-                    // Calculate response size
-                    let response_json = serde_json::to_string(&response).unwrap_or_default();
-                    let response_size = response_json.len();
-
-                    // Count content blocks (choices)
-                    let content_blocks = response
-                        .get("choices")
-                        .and_then(|c| c.as_array())
-                        .map(|a| a.len())
-                        .unwrap_or(0);
-
-                    // Emit StatsUpdated event with token counts and model_used
-                    let store_stats = session_store.clone();
-                    let sid_stats = session_id.clone();
-                    let rid_stats = request_id.clone();
-                    let ua_clone = user_agent.clone();
-                    tokio::spawn(async move {
-                        use lunaroute_session::events::TokenTotals;
-
-                        let token_updates = if prompt_tokens > 0 || completion_tokens > 0 {
-                            Some(TokenTotals {
-                                total_input: prompt_tokens,
-                                total_output: completion_tokens,
-                                total_thinking: 0,
-                                total_reasoning: 0,
-                                total_cached: 0,
-                                total_cache_read: 0,
-                                total_cache_creation: 0,
-                                total_audio_input: 0,
-                                total_audio_output: 0,
-                                grand_total: total_tokens,
-                                by_model: Default::default(),
-                            })
-                        } else {
-                            None
-                        };
-
-                        let event = SessionEvent::StatsUpdated {
-                            session_id: sid_stats,
-                            request_id: rid_stats,
-                            timestamp: chrono::Utc::now(),
-                            token_updates,
-                            tool_call_updates: None,
-                            model_used,
-                            response_size_bytes: response_size,
-                            content_blocks,
-                            has_refusal: false,
-                            user_agent: ua_clone,
-                        };
-                        if let Ok(json) = serde_json::to_value(event) {
-                            let _ = store_stats.write_event(None, json).await;
-                        }
-                    });
-
-                    let store_clone = session_store.clone();
-                    let session_id_clone = session_id.clone();
-                    let request_id_clone = request_id.clone();
-                    let response_clone = response.clone();
-                    let start_clone = start_time;
-                    let prompt_tokens_clone = prompt_tokens;
-                    let completion_tokens_clone = completion_tokens;
-                    let total_tokens_clone = total_tokens;
-                    tokio::spawn(async move {
-                        use lunaroute_session::events::TokenTotals;
-
-                        let duration = start_clone.elapsed();
-
-                        // Extract finish_reason from OpenAI response (best effort)
-                        let finish_reason = response_clone
-                            .get("choices")
-                            .and_then(|c| c.as_array())
-                            .and_then(|choices| choices.first())
-                            .and_then(|choice| choice.get("finish_reason"))
-                            .and_then(|fr| fr.as_str())
-                            .map(|s| s.to_string());
-
-                        let event = SessionEvent::Completed {
-                            session_id: session_id_clone.clone(),
-                            request_id: request_id_clone,
-                            timestamp: chrono::Utc::now(),
-                            success: status.is_success(),
-                            error: (!status.is_success())
-                                .then(|| format!("HTTP {}", status.as_u16())),
-                            finish_reason,
-                            final_stats: Box::new(FinalSessionStats {
-                                total_duration_ms: duration.as_millis() as u64,
-                                provider_time_ms: duration.as_millis() as u64,
-                                proxy_overhead_ms: 0.0,
-                                total_tokens: TokenTotals {
-                                    total_input: prompt_tokens_clone,
-                                    total_output: completion_tokens_clone,
-                                    total_thinking: 0,
-                                    total_reasoning: 0,
-                                    total_cached: 0,
-                                    total_cache_read: 0,
-                                    total_cache_creation: 0,
-                                    total_audio_input: 0,
-                                    total_audio_output: 0,
-                                    grand_total: total_tokens_clone,
-                                    by_model: Default::default(),
-                                },
-                                tool_summary: Default::default(),
-                                performance: Default::default(),
-                                streaming_stats: None,
-                                estimated_cost: None,
-                            }),
-                        };
-                        if let Ok(json) = serde_json::to_value(event) {
-                            let _ = store_clone.write_event(None, json).await;
-                        }
-                    });
+        None
+    };
+    let upstream = request.body(body).send().await;
+    if !observe {
+        if let Some(metrics) = &state.metrics {
+            use lunaroute_egress::openai::OpenAITarget;
+            let (name, provider) = match target {
+                OpenAITarget::OAuth => ("oauth", "openai"),
+                OpenAITarget::Api => ("api", "openai"),
+                OpenAITarget::Codex => ("codex", "chatgpt"),
+                OpenAITarget::ChatGpt => ("backend-api", "chatgpt"),
+            };
+            let elapsed = start.elapsed().as_secs_f64();
+            match &upstream {
+                Ok(r) if r.status().is_success() || r.status().is_redirection() => {
+                    metrics.record_request_success(name, "none", provider, elapsed)
                 }
-
-                let mut response = Response::new(axum::body::Body::from(bytes));
-                *response.status_mut() = status;
-                *response.headers_mut() = response_headers;
-                Ok(response)
-            }
-            Err(e) => {
-                // Record error in session if recording is enabled
-                if let (Some(session_store), Some(session_id), Some(request_id)) = (
-                    &state.session_store,
-                    &recording_session_id,
-                    &recording_request_id,
-                ) {
-                    use lunaroute_session::{SessionEvent, events::FinalSessionStats};
-
-                    let store_clone = session_store.clone();
-                    let session_id_clone = session_id.clone();
-                    let request_id_clone = request_id.clone();
-                    let error_msg = e.to_string();
-                    let start_clone = start_time;
-                    tokio::spawn(async move {
-                        let duration = start_clone.elapsed();
-                        let event = SessionEvent::Completed {
-                            session_id: session_id_clone.clone(),
-                            request_id: request_id_clone,
-                            timestamp: chrono::Utc::now(),
-                            success: false,
-                            error: Some(error_msg),
-                            finish_reason: Some("error".to_string()),
-                            final_stats: Box::new(FinalSessionStats {
-                                total_duration_ms: duration.as_millis() as u64,
-                                provider_time_ms: 0,
-                                proxy_overhead_ms: duration.as_millis() as f64,
-                                total_tokens: Default::default(),
-                                tool_summary: Default::default(),
-                                performance: Default::default(),
-                                streaming_stats: None,
-                                estimated_cost: None,
-                            }),
-                        };
-                        if let Ok(json) = serde_json::to_value(event) {
-                            let _ = store_clone.write_event(None, json).await;
-                        }
-                    });
+                Ok(r) => metrics.record_request_failure(
+                    name,
+                    "none",
+                    provider,
+                    r.status().as_str(),
+                    elapsed,
+                ),
+                Err(_) => {
+                    metrics.record_request_failure(name, "none", provider, "transport", elapsed)
                 }
-
-                Err(IngressError::ProviderError(e.to_string()))
             }
         }
+        return match upstream {
+            Ok(response) => raw_response(response),
+            Err(_) => StatusCode::BAD_GATEWAY.into_response(),
+        };
+    }
+    let context = responses::Context::new(state, &headers);
+    let encoding = content_encoding(&headers);
+    let Ok(upstream) = upstream else {
+        tokio::spawn(async move {
+            let request = decoded_json(payload, encoding).await;
+            let turn = context.start(request, false, start, request_size).await;
+            turn.finish("transport_error").await;
+        });
+        return StatusCode::BAD_GATEWAY.into_response();
+    };
+    let status = upstream.status();
+    let headers = forwardable_headers(upstream.headers());
+    let encoding_out = content_encoding(&headers);
+    let sse = headers
+        .get("content-type")
+        .and_then(|h| h.to_str().ok())
+        .is_some_and(|v| {
+            v.split(';')
+                .next()
+                .is_some_and(|t| t.trim().eq_ignore_ascii_case("text/event-stream"))
+        });
+    let (forwarded, mut observed) =
+        crate::async_stream_parser::observe_bytes(upstream.bytes_stream().boxed());
+    tokio::spawn(async move {
+        let request = decoded_json(payload, encoding).await;
+        let streaming = sse || (status.is_success() && request["stream"] == true);
+        let mut turn = context.start(request, streaming, start, request_size).await;
+        if !status.is_success() {
+            // Error bodies can echo credentials.
+            while observed.next().await.is_some() {}
+            turn.finish(&format!("HTTP {}", status.as_u16())).await;
+            return;
+        }
+        if streaming && encoding_out.is_empty() {
+            read_events(&mut turn, observed).await;
+        } else {
+            let mut raw = Vec::new();
+            while let Some(chunk) = observed.next().await {
+                let Ok(chunk) = chunk else {
+                    turn.finish("interrupted").await;
+                    return;
+                };
+                raw.extend_from_slice(&chunk);
+            }
+            let body = tokio::task::spawn_blocking(move || {
+                crate::async_stream_parser::decode_response_body(
+                    &raw,
+                    &encoding_out,
+                    MAX_OBSERVATION,
+                )
+            })
+            .await
+            .ok()
+            .and_then(Result::ok);
+            if let Some(body) = body {
+                if streaming {
+                    read_events(
+                        &mut turn,
+                        futures::stream::iter([Ok(bytes::Bytes::from(body))]).boxed(),
+                    )
+                    .await;
+                } else if let Ok(value) = serde_json::from_slice(&body) {
+                    turn.response(&value, body.len());
+                }
+            }
+        }
+        turn.finish("interrupted").await;
+    });
+    let mut response = Response::new(axum::body::Body::from_stream(forwarded));
+    *response.status_mut() = status;
+    *response.headers_mut() = headers;
+    response
+}
+
+pub(crate) fn raw_response(upstream: reqwest::Response) -> Response {
+    let status = upstream.status();
+    let headers = forwardable_headers(upstream.headers());
+    let mut response = Response::new(axum::body::Body::from_stream(upstream.bytes_stream()));
+    *response.status_mut() = status;
+    *response.headers_mut() = headers;
+    response
+}
+
+const MAX_OBSERVATION: usize = 32 * 1024 * 1024;
+
+fn content_encoding(headers: &axum::http::HeaderMap) -> String {
+    headers
+        .get_all("content-encoding")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+async fn decoded_json(body: Option<bytes::Bytes>, encoding: String) -> serde_json::Value {
+    tokio::task::spawn_blocking(move || {
+        let decoded =
+            crate::async_stream_parser::decode_response_body(&body?, &encoding, MAX_OBSERVATION)
+                .ok()?;
+        serde_json::from_slice(&decoded).ok()
+    })
+    .await
+    .ok()
+    .flatten()
+    .unwrap_or_default()
+}
+
+async fn read_events(
+    turn: &mut responses::Turn,
+    stream: futures::stream::BoxStream<'static, Result<bytes::Bytes, std::io::Error>>,
+) {
+    use futures::{AsyncBufReadExt, TryStreamExt, io::BufReader};
+    // Split incrementally so an unterminated line is scanned only once. The
+    // observation byte budget also bounds a single event spanning many chunks.
+    let mut lines = BufReader::new(stream.into_async_read());
+    let mut line = Vec::new();
+    let mut name = String::new();
+    let mut data = Vec::new();
+    loop {
+        line.clear();
+        match lines.read_until(b'\n', &mut line).await {
+            Ok(0) => break,
+            Err(_) => return,
+            Ok(_) => {}
+        }
+        let line = line.strip_suffix(b"\n").unwrap_or(&line);
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if line.is_empty() {
+            if let Ok(json) = serde_json::from_slice(&data)
+                && turn.event(&json, &name, data.len())
+            {
+                return;
+            }
+            data.clear();
+            name.clear();
+        } else if let Some(value) = line.strip_prefix(b"event:") {
+            name = String::from_utf8_lossy(value).trim().to_owned();
+        } else if let Some(value) = line.strip_prefix(b"data:") {
+            if !data.is_empty() {
+                data.push(b'\n');
+            }
+            data.extend_from_slice(value.strip_prefix(b" ").unwrap_or(value));
+        }
+    }
+    if let Ok(json) = serde_json::from_slice(&data) {
+        turn.event(&json, &name, data.len());
     }
 }
 
@@ -2010,61 +1158,6 @@ async fn list_models() -> Result<Json<ModelsListResponse>, IngressError> {
         object: "list".to_string(),
         data: models,
     }))
-}
-
-/// Passthrough handler for /v1/models endpoint
-async fn models_passthrough(
-    State(state): State<Arc<OpenAIPassthroughState>>,
-    headers: axum::http::HeaderMap,
-) -> Result<Response, IngressError> {
-    tracing::debug!("OpenAI models API passthrough mode");
-
-    // Pass through headers
-    let mut passthrough_headers = std::collections::HashMap::new();
-    for (name, value) in headers.iter() {
-        if let Ok(value_str) = value.to_str() {
-            // Normalize header names to lowercase for consistent lookups
-            passthrough_headers.insert(name.as_str().to_lowercase(), value_str.to_string());
-        }
-    }
-
-    match state
-        .connector
-        .get_passthrough("models", passthrough_headers)
-        .await
-    {
-        Ok(response) => Ok(Json(response).into_response()),
-        Err(e) => {
-            // Handle provider errors by returning proper status codes
-            use lunaroute_egress::EgressError;
-            match e {
-                EgressError::ProviderError {
-                    status_code,
-                    message,
-                } => {
-                    tracing::debug!("Provider returned error: {} - {}", status_code, message);
-                    // Parse error body as JSON if possible, otherwise wrap in error object
-                    let error_json = serde_json::from_str::<serde_json::Value>(&message)
-                        .unwrap_or_else(|_| {
-                            serde_json::json!({
-                                "error": {
-                                    "message": message,
-                                    "type": "provider_error",
-                                    "code": status_code,
-                                }
-                            })
-                        });
-                    Ok((
-                        axum::http::StatusCode::from_u16(status_code)
-                            .unwrap_or(axum::http::StatusCode::BAD_GATEWAY),
-                        Json(error_json),
-                    )
-                        .into_response())
-                }
-                _ => Err(IngressError::ProviderError(e.to_string())),
-            }
-        }
-    }
 }
 
 /// Create OpenAI router with provider state
@@ -2125,22 +1218,30 @@ pub fn passthrough_router(
         provider_registry,
     });
 
-    Router::new()
-        .route("/v1/chat/completions", post(chat_completions_passthrough))
+    let mut router = Router::new()
         .route(
-            "/v1/responses",
-            post(responses_passthrough).get(crate::responses_ws::responses_ws_handler),
+            "/v1/chat/completions",
+            post(chat_completions_passthrough)
+                .layer(axum::middleware::from_fn(crate::bypass::validate_route)),
         )
-        // Codex compat: base_url without /v1
-        .route(
-            "/responses",
-            post(responses_passthrough).get(crate::responses_ws::responses_ws_handler),
-        )
-        .route("/v1/models", get(models_passthrough))
-        // Codex compat: base_url without /v1
-        .route("/models", get(models_passthrough))
-        .layer(tower_http::compression::CompressionLayer::new())
-        .with_state(state)
+        .route("/v1/models", get(native_passthrough))
+        .route("/models", get(native_passthrough))
+        .route("/oauth/token", post(native_passthrough))
+        .route("/oauth/revoke", post(native_passthrough));
+    // Forward the entire namespace. New endpoints and transport upgrades
+    // do not require a Codex version check or a new route.
+    for path in [
+        "/backend-api",
+        "/backend-api/",
+        "/backend-api/{*path}",
+        "/responses",
+        "/responses/{*path}",
+        "/v1/responses",
+        "/v1/responses/{*path}",
+    ] {
+        router = router.route(path, axum::routing::any(native_passthrough));
+    }
+    router.with_state(state)
 }
 
 /// Passthrough handler for OpenAI→OpenAI routing (no normalization)

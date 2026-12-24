@@ -10,12 +10,20 @@ use std::sync::{Arc, Mutex};
 #[allow(dead_code)]
 pub struct InMemorySessionStore {
     events: Arc<Mutex<Vec<serde_json::Value>>>,
+    fail: bool,
 }
 
 #[allow(dead_code)]
 impl InMemorySessionStore {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn failing() -> Self {
+        Self {
+            fail: true,
+            ..Self::default()
+        }
     }
 
     /// Get all recorded events as SessionEvent enum
@@ -36,6 +44,9 @@ impl SessionStore for InMemorySessionStore {
         _tenant_id: Option<TenantId>,
         event: serde_json::Value,
     ) -> Result<(), CoreError> {
+        if self.fail {
+            return Err(CoreError::SessionStore("writer offline".into()));
+        }
         self.events.lock().unwrap().push(event);
         Ok(())
     }

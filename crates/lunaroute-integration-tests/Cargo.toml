@@ -29,6 +29,8 @@ tempfile = { workspace = true }
 reqwest = { workspace = true }
 
 [dev-dependencies]
+lunaroute-session-sqlite = { path = "../lunaroute-session-sqlite" }
+sqlx = { version = "0.8", features = ["runtime-tokio", "sqlite"] }
 brotli = { workspace = true }
 flate2 = { workspace = true }
 zstd = { workspace = true }

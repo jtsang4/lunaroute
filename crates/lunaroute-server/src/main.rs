@@ -329,17 +329,24 @@ impl Provider for LoggingProvider {
     }
 }
 
-/// Handle the 'env' subcommand - start server in background and output export commands
-fn handle_env_command(
-    host: Option<String>,
-    port: Option<u16>,
-) -> Result<(), Box<dyn std::error::Error>> {
+fn codex_hint(base: &str) -> String {
+    format!(
+        r#"Codex with ChatGPT (run codex login, then set these top-level keys in ~/.codex/config.toml)
+Use LUNAROUTE_PUBLIC_BASE_URL for an HTTPS deployment. Workspace routing can require HTTPS.
+openai_base_url = "{base}/backend-api/codex"
+chatgpt_base_url = "{base}/backend-api/"
+codex -c 'openai_base_url="{base}/backend-api/codex"' -c 'chatgpt_base_url="{base}/backend-api/"' exec "reply with PONG""#
+    )
+}
+
+fn handle_env_command(config: &ServerConfig, cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
     use std::process::{Command, Stdio};
     use std::thread;
     use std::time::Duration;
 
-    let host = host.unwrap_or_else(|| "127.0.0.1".to_string());
-    let port = port.unwrap_or(8081);
+    let base = config.client_origin()?;
+    let host = &config.host;
+    let port = config.port;
 
     // Get the current executable path
     let exe_path = std::env::current_exe()?;
@@ -351,24 +358,16 @@ fn handle_env_command(
         .stderr(Stdio::null())
         .stdin(Stdio::null());
 
-    // Add environment variables if they exist in the current environment
-    if let Ok(val) = std::env::var("LUNAROUTE_HOST") {
-        cmd.env("LUNAROUTE_HOST", val);
-    } else {
-        cmd.env("LUNAROUTE_HOST", &host);
+    cmd.env("LUNAROUTE_HOST", host)
+        .env("LUNAROUTE_PORT", port.to_string());
+    if let Some(path) = &cli.config {
+        cmd.arg("--config").arg(path);
     }
-
-    if let Ok(val) = std::env::var("LUNAROUTE_PORT") {
-        cmd.env("LUNAROUTE_PORT", val);
-    } else {
-        cmd.env("LUNAROUTE_PORT", port.to_string());
+    if let Some(path) = &cli.bootstrap {
+        cmd.arg("--bootstrap").arg(path);
     }
-
-    // Preserve other relevant environment variables
-    for (key, value) in std::env::vars() {
-        if key.starts_with("LUNAROUTE_") || key == "OPENAI_API_KEY" || key == "ANTHROPIC_API_KEY" {
-            cmd.env(key, value);
-        }
+    if let Some(dialect) = &cli.dialect {
+        cmd.arg("--dialect").arg(dialect);
     }
 
     // Spawn the server process in background
@@ -425,11 +424,18 @@ fn handle_env_command(
         eprintln!("# Check logs for errors");
     }
 
-    // Output shell export commands
-    println!("export ANTHROPIC_BASE_URL=http://{}:{}", host, port);
-    println!("export OPENAI_BASE_URL=http://{}:{}/v1", host, port);
-    eprintln!("# LunaRoute server started on http://{}:{}", host, port);
-    eprintln!("# Web UI available at http://{}:8082", host);
+    // Keep stdout safe for shell evaluation.
+    println!("export ANTHROPIC_BASE_URL={base}");
+    println!("export OPENAI_BASE_URL={base}/v1");
+    eprintln!("# LunaRoute listening on {host}:{port}");
+    eprintln!("# OPENAI_BASE_URL is for API key clients");
+    eprintln!("{}", codex_hint(&base));
+    if config.ui.enabled {
+        eprintln!(
+            "# Local Web UI at http://{}:{}",
+            config.ui.host, config.ui.port
+        );
+    }
 
     Ok(())
 }
@@ -465,12 +471,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             lunaroute_session::import_sessions(config).await?;
             return Ok(());
         }
-        Some(Commands::Env { host, port }) => {
-            // Start server in background and output shell export commands
-            handle_env_command(host, port)?;
-            return Ok(());
-        }
-        Some(Commands::Serve) | None => {
+        Some(Commands::Env { .. } | Commands::Serve) | None => {
             // Continue with server startup (default behavior)
         }
     }
@@ -606,6 +607,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Merge environment variables (they override config file/database)
     config.merge_env();
+    if let Some(Commands::Env { ref host, port }) = cli.command {
+        if let Some(host) = host {
+            config.host.clone_from(host);
+        }
+        if let Some(port) = port {
+            config.port = port;
+        }
+        return handle_env_command(&config, &cli);
+    }
+    let client_origin = config.client_origin()?;
+
+    // A legacy subscription base is never an API key destination.
+    if let Some(provider) = config.providers.openai.as_mut()
+        && let Some(url) = provider.base_url.as_deref()
+        && let Some(backend) = url.trim_end_matches('/').strip_suffix("/codex")
+        && backend.ends_with("/backend-api")
+    {
+        config
+            .codex
+            .chatgpt_base_url
+            .get_or_insert_with(|| backend.to_owned());
+        provider.base_url = None;
+    }
 
     // ============================================================================
     // PHASE 7: Initialize session store
@@ -686,7 +710,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     // Build EnvFilter with base level
-    let mut filter = EnvFilter::new(format!("{}", log_level));
+    // HTTP library trace events can contain full headers, including cookies.
+    let mut filter = EnvFilter::new(format!("{log_level},hyper=warn,h2=warn,reqwest=warn"));
 
     // By default, set sqlx to WARN to suppress query logs
     // Only enable DEBUG for sqlx if log_sql_queries is true
@@ -780,7 +805,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             });
         }
 
-        let conn = OpenAIConnector::new(provider_config).await?;
+        let conn = OpenAIConnector::new(provider_config)
+            .await?
+            .with_codex_upstreams(config.codex.clone());
 
         // Build the provider stack (order matters!)
         // 1. Start with connector
@@ -1133,6 +1160,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let client = Arc::new(
             reqwest::Client::builder()
                 .connect_timeout(std::time::Duration::from_secs(10))
+                .read_timeout(std::time::Duration::from_secs(600))
                 .redirect(reqwest::redirect::Policy::none())
                 .no_gzip()
                 .no_brotli()
@@ -1185,7 +1213,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
     } else {
-        api_router
+        with_bypass(api_router, None, path_classifier)
     };
 
     // Create health/metrics router
@@ -1233,30 +1261,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     info!("");
     info!("✅ LunaRoute gateway listening on http://{}", addr);
-    info!("   API endpoints:");
-    match config.api_dialect {
-        ApiDialect::OpenAI => {
-            info!("   - OpenAI API: http://{}/v1/chat/completions", addr);
+    if matches!(config.api_dialect, ApiDialect::OpenAI | ApiDialect::Both) {
+        info!("OpenAI API key clients: export OPENAI_BASE_URL={client_origin}/v1");
+        if config.providers.openai.as_ref().is_some_and(|p| p.enabled) {
+            info!("{}", codex_hint(&client_origin));
         }
-        ApiDialect::Anthropic => {
-            info!("   - Anthropic API: http://{}/v1/messages", addr);
-            info!(
-                "   💡 For Claude Code: export ANTHROPIC_BASE_URL=http://{}",
-                addr
-            );
-        }
-        ApiDialect::Both => {
-            info!("   - OpenAI API:      http://{}/v1/chat/completions", addr);
-            info!("   - Anthropic API:   http://{}/v1/messages", addr);
-            info!(
-                "   💡 For Claude Code: export ANTHROPIC_BASE_URL=http://{}",
-                addr
-            );
-            info!(
-                "   💡 For Codex:       export OPENAI_BASE_URL=http://{}",
-                addr
-            );
-        }
+    }
+    if matches!(config.api_dialect, ApiDialect::Anthropic | ApiDialect::Both) {
+        info!("Claude Code: export ANTHROPIC_BASE_URL={client_origin}");
     }
     info!("   Observability:");
     info!("   - Health check:       http://{}/healthz", addr);

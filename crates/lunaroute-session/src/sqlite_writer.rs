@@ -332,7 +332,7 @@ impl SqliteWriter {
         .map_err(|e| WriterError::Database(e.to_string()))?;
 
         // For fresh databases, start at version 1 and let migrations handle the upgrade
-        sqlx::query("INSERT OR IGNORE INTO schema_version (version) VALUES (1)")
+        sqlx::query("INSERT INTO schema_version (version) SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM schema_version)")
             .execute(pool)
             .await
             .map_err(|e| WriterError::Database(e.to_string()))?;
@@ -699,7 +699,7 @@ impl SqliteWriter {
 
     /// Run schema migrations to bring database up to current version
     async fn run_migrations(pool: &SqlitePool) -> WriterResult<()> {
-        const CURRENT_VERSION: i32 = 5;
+        const CURRENT_VERSION: i32 = 6;
 
         // Clean up any duplicate version entries (fix for previous bug where INSERT OR IGNORE could create duplicates)
         // Keep only the minimum version (the one we need to migrate from)
@@ -1334,10 +1334,32 @@ impl SqliteWriter {
                     WriterError::Database(format!("Migration 4->5 failed (version update): {}", e))
                 })?;
 
-            #[allow(unused_assignments)]
-            {
-                current_version = 5;
+            current_version = 5;
+        }
+
+        // Responses reports cached input and reasoning output as subsets. Keep the
+        // per-category counters but count each token once in the session total.
+        if current_version == 5 {
+            let db_error = |e: sqlx::Error| WriterError::Database(format!("Migration 5->6: {e}"));
+            let mut tx = pool.begin().await.map_err(db_error)?;
+            for statement in [
+                "ALTER TABLE sessions DROP COLUMN total_tokens",
+                "ALTER TABLE sessions ADD COLUMN total_tokens INTEGER GENERATED ALWAYS AS (
+                    input_tokens + output_tokens +
+                    CASE WHEN listener = 'responses' THEN 0 ELSE
+                        COALESCE(thinking_tokens, 0) + COALESCE(reasoning_tokens, 0) +
+                        COALESCE(cache_read_tokens, 0) + COALESCE(cache_creation_tokens, 0) +
+                        COALESCE(audio_input_tokens, 0) + COALESCE(audio_output_tokens, 0)
+                    END
+                ) VIRTUAL",
+                "UPDATE schema_version SET version = 6",
+            ] {
+                sqlx::query(statement)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(db_error)?;
             }
+            tx.commit().await.map_err(db_error)?;
         }
 
         Ok(())
@@ -1829,8 +1851,9 @@ impl SessionWriter for SqliteWriter {
                     sqlx::query(
                         r#"
                         UPDATE sessions
-                        SET request_text = ?
-                        WHERE session_id = ?
+                        SET request_text = CASE WHEN listener = 'responses'
+                            THEN COALESCE(NULLIF(?1, ''), request_text) ELSE ?1 END
+                        WHERE session_id = ?2
                         "#,
                     )
                     .bind(request_text)
@@ -1880,11 +1903,11 @@ impl SessionWriter for SqliteWriter {
                         UPDATE sessions
                         SET response_text = ?,
                             model_used = ?,
-                            output_tokens = ?,
+                            output_tokens = CASE WHEN listener = 'responses' THEN COALESCE(output_tokens, 0) ELSE 0 END + ?,
                             thinking_tokens = ?,
-                            reasoning_tokens = ?,
-                            input_tokens = ?,
-                            cache_read_tokens = ?,
+                            reasoning_tokens = CASE WHEN listener = 'responses' THEN COALESCE(reasoning_tokens, 0) ELSE 0 END + ?,
+                            input_tokens = CASE WHEN listener = 'responses' THEN COALESCE(input_tokens, 0) ELSE 0 END + ?,
+                            cache_read_tokens = CASE WHEN listener = 'responses' THEN COALESCE(cache_read_tokens, 0) ELSE 0 END + ?,
                             cache_creation_tokens = ?,
                             audio_input_tokens = ?,
                             audio_output_tokens = ?,
@@ -1927,8 +1950,9 @@ impl SessionWriter for SqliteWriter {
                             cache_read_tokens, cache_creation_tokens,
                             audio_input_tokens, audio_output_tokens,
                             tokens_per_second, thinking_percentage,
-                            response_size_bytes, content_blocks, has_refusal
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            response_size_bytes, content_blocks, has_refusal, user_agent
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                            (SELECT user_agent FROM sessions WHERE session_id = ? AND listener = 'responses'))
                         "#,
                     )
                     .bind(session_id)
@@ -1949,6 +1973,7 @@ impl SessionWriter for SqliteWriter {
                     .bind(response_size)
                     .bind(content_blocks)
                     .bind(stats.has_refusal)
+                    .bind(session_id)
                     .execute(&mut *tx)
                     .await
                     .map_err(|e| {
@@ -2727,7 +2752,7 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(version, 5);
+        assert_eq!(version, 6);
     }
 
     #[tokio::test]
