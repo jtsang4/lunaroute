@@ -22,44 +22,47 @@
 
 A blazing-fast local proxy for AI coding assistants that gives you complete visibility into every LLM interaction. Zero configuration, sub-millisecond overhead, and powerful debugging capabilities.
 
-## ⚡ Quick Start - Literally One Command
+## Quick start
 
-```bash
-eval $(lunaroute-server env)
+Run `lunaroute-server serve` in the foreground or use `eval "$(lunaroute-server env)"` to start it in the background. The default listener is `http://127.0.0.1:8081`. Claude Code, Codex with ChatGPT and OpenAI API key clients can use the same instance. The `env` command exports `ANTHROPIC_BASE_URL` for Claude Code and `OPENAI_BASE_URL` for API key clients. It prints the Codex settings separately.
+
+### Codex with ChatGPT
+
+Run `codex login` and choose ChatGPT. Add both settings at the top of `~/.codex/config.toml`, before any table headers. Replace `https://proxy.example.com:8443` with the trusted HTTPS origin of your deployment, including the port when needed.
+
+```toml
+openai_base_url = "https://proxy.example.com:8443/backend-api/codex"
+chatgpt_base_url = "https://proxy.example.com:8443/backend-api/"
 ```
 
-**That's it!** This single command:
-- ✅ Starts LunaRoute server in the background
-- ✅ Configures Claude Code (sets `ANTHROPIC_BASE_URL`)
-- ✅ Configures Codex CLI (sets `OPENAI_BASE_URL`)
-- ✅ Accepts **both** OpenAI and Anthropic formats simultaneously
-- ✅ Tracks every token, tool call, and conversation
-
-Start coding with your AI assistant immediately - both APIs are ready to use!
-
----
-
-### Alternative: Manual Setup
-
-If you prefer to run the server manually:
+For a single run, use command-line overrides.
 
 ```bash
-# Terminal 1: Start the server
-lunaroute-server
-
-# Terminal 2: Point your AI tools to it
-export ANTHROPIC_BASE_URL=http://localhost:8081  # For Claude Code
-export OPENAI_BASE_URL=http://localhost:8081/v1  # For Codex CLI
+base=https://proxy.example.com:8443
+codex -c "openai_base_url=\"$base/backend-api/codex\"" \
+      -c "chatgpt_base_url=\"$base/backend-api/\"" exec "reply with PONG"
 ```
 
-**That's it.** No API keys to configure, no YAML files to write, nothing. LunaRoute automatically:
-- ✅ Accepts **both** OpenAI and Anthropic formats simultaneously
-- ⚡ Runs in **dual passthrough mode** (zero normalization overhead)
-- 🔑 Preserves client authentication, including Claude subscription OAuth; configured keys are fallbacks
-- 📊 Tracks every token, tool call, and conversation
-- 🎯 Selects the upstream from the API path, provider headers, and model without switching modes
+Codex sends its own OAuth credentials. Keep `providers.openai.codex_auth.enabled` off for client authentication. Enabling it selects server-side credentials for Codex inference. Optional refresh and revocation overrides apply to Codex processes launched in the same shell.
 
-Claude `/v1/messages` requests and OpenAI chat/Responses requests use their native passthrough handlers. Native HTTP forwarding preserves request and response bytes, including unknown fields, headers, SSE events, and compressed content. Statistics read a bounded copy independently; unsupported content or observation failures leave forwarding intact. Bypass routes auxiliary requests individually, including Claude token counting and each provider's model and file endpoints. Shared endpoints use provider-specific headers or the model; requests with conflicting or insufficient information return an error before any credentials are forwarded. Custom upstream addresses can still be set in provider configuration.
+```bash
+export CODEX_REFRESH_TOKEN_URL_OVERRIDE="$base/oauth/token"
+export CODEX_REVOKE_TOKEN_URL_OVERRIDE="$base/oauth/revoke"
+```
+
+Codex workspace routing can require HTTPS even on loopback. For clients that accept local HTTP, use `http://127.0.0.1:8081` as the base. For HTTPS, terminate TLS at a trusted front end, forward HTTP/1.1 WebSocket upgrades, preserve headers with underscores such as `session_id`, and disable buffering and compression for proxied streams. Set `LUNAROUTE_PUBLIC_BASE_URL` or YAML `public_base_url` to the public origin for CLI hints and shell exports. This leaves the bind address and upstreams unchanged. Restrict access to the proxy, UI and recordings. Prompts, responses and tool arguments can contain private data.
+
+| Client traffic | Default upstream |
+| --- | --- |
+| Claude Code `/v1/messages`, count_tokens and Anthropic model requests | `https://api.anthropic.com` |
+| Codex Responses (HTTP/SSE or WS), models and compaction | `https://chatgpt.com/backend-api/codex` |
+| ChatGPT usage, accounts, configuration, analytics and transcription | `https://chatgpt.com/backend-api` |
+| POST `/oauth/token` and `/oauth/revoke` | `https://auth.openai.com/oauth` |
+| OpenAI API key clients | `https://api.openai.com/v1` |
+
+The short paths `/responses` and `/models` also accept a `/v1` prefix. A ChatGPT account header or JWT-shaped bearer selects Codex. OpenAI `sk-` keys select the API, and `sk-ant-` credentials identify Anthropic. Conflicting credentials and ambiguous shared routes are rejected before forwarding. For Codex in API key mode set `openai_base_url = "https://proxy.example.com:8443/v1"` and use API key login.
+
+Native HTTP routes preserve queries, repeated headers, status codes and compressed bodies. WebSocket upgrades and frames pass through to the selected upstream. A bounded observer records inference sessions in SQLite and JSONL. Authentication payloads stay outside session recording. See the [Codex smoke test](docs/plans/2026-04-16-codex-ws-smoke.md) for transport and usage checks.
 
 ---
 
@@ -95,12 +98,11 @@ eval $(lunaroute-server env)
 $ lunaroute-server env
 export ANTHROPIC_BASE_URL=http://127.0.0.1:8081
 export OPENAI_BASE_URL=http://127.0.0.1:8081/v1
-# LunaRoute server started on http://127.0.0.1:8081
-# Web UI available at http://127.0.0.1:8082
+# Codex settings and listener information are printed on stderr.
 
 $ eval $(lunaroute-server env)  # Sets env vars and starts server
 
-$ # Now use your AI tools normally - they're automatically configured!
+$ # Use the printed TOML settings for Codex with ChatGPT.
 ```
 
 ### Privacy & Performance
@@ -155,8 +157,7 @@ The fastest way to get started - automatically starts server and configures your
 # One command does everything!
 eval $(lunaroute-server env)
 
-# Now use your AI tools - they're automatically configured
-# Both Claude Code and Codex CLI work immediately
+# Use the printed TOML settings for Codex with ChatGPT.
 ```
 
 **What happens:**
@@ -189,7 +190,7 @@ lunaroute-server
 export ANTHROPIC_BASE_URL=http://localhost:8081
 export OPENAI_BASE_URL=http://localhost:8081/v1
 
-# Now use Claude Code or Codex CLI
+# Use these exports for Claude Code and OpenAI API key clients.
 # View sessions at http://localhost:8082
 ```
 
@@ -213,11 +214,17 @@ Need more control? Use a config file:
 host: "127.0.0.1"
 port: 8081
 api_dialect: "both"  # Already the default!
+# public_base_url: "https://proxy.example.com:8443"
+# Optional trusted upstream overrides. The Codex URL defaults to chatgpt_base_url + /codex.
+# codex:
+#   chatgpt_base_url: "https://chatgpt.com/backend-api"
+#   codex_base_url: "https://chatgpt.com/backend-api/codex"
+#   oauth_base_url: "https://auth.openai.com/oauth"
 
 providers:
   openai:
     enabled: true
-    base_url: "https://api.openai.com/v1"  # Or use ChatGPT backend
+    base_url: "https://api.openai.com/v1"
     # api_key: "sk-..."  # Optional: defaults to OPENAI_API_KEY env var
 
   anthropic:
@@ -371,20 +378,19 @@ eval $(lunaroute-server env --port 8090)
 # Custom host and port
 eval $(lunaroute-server env --host 0.0.0.0 --port 8090)
 
-# Check what it does without executing
+# Start the server and print the exports
 lunaroute-server env
 # Output:
 #   export ANTHROPIC_BASE_URL=http://127.0.0.1:8081
 #   export OPENAI_BASE_URL=http://127.0.0.1:8081/v1
-#   # LunaRoute server started on http://127.0.0.1:8081
-#   # Web UI available at http://127.0.0.1:8082
+# Codex settings and listener information are printed on stderr.
 ```
 
 **What happens:**
 - Server starts in background (detached from terminal)
 - Environment variables are set in your current shell
 - Server continues running even if you close the terminal
-- Both Claude Code and Codex CLI are instantly configured
+- Codex TOML and a one-off command are printed on stderr
 
 **Stop the server:**
 ```bash
@@ -417,6 +423,8 @@ export LUNAROUTE_LOG_REQUESTS=false
 # Server settings
 export LUNAROUTE_HOST=127.0.0.1
 export LUNAROUTE_PORT=8081
+# Optional origin advertised to clients behind a TLS reverse proxy
+export LUNAROUTE_PUBLIC_BASE_URL=https://proxy.example.com:8443
 
 # UI
 export LUNAROUTE_UI_ENABLED=true
@@ -526,7 +534,7 @@ See `examples/configs/provider-switch-notification.yaml` for complete example.
 ### Supported AI Assistants
 
 - ✅ **Claude Code** - Full passthrough support, zero config
-- ✅ **OpenAI Codex CLI** - Automatic auth.json integration. Supports both HTTP and WebSocket transports — set `supports_websockets = true` in `~/.codex/config.toml` to use the WS path (lunaroute terminates the WS and drives the HTTP pipeline; session recording, markers, and metrics all work the same).
+- ✅ **OpenAI Codex CLI** - [ChatGPT login](#codex-with-chatgpt), native WebSocket and HTTP/SSE, models, compaction and usage.
 - ✅ **OpenCode** - Standard OpenAI/Anthropic API compatibility
 - ✅ **Custom Clients** - Any tool using OpenAI or Anthropic APIs
 

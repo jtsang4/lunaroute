@@ -3,26 +3,19 @@
 # This configuration enables BOTH OpenAI and Anthropic API formats simultaneously
 # in a single server instance using the "both" dialect mode.
 #
-# DUAL-DIALECT MODE:
-# - api_dialect: "both" → accepts BOTH formats:
-#   * OpenAI format at /v1/chat/completions
-#   * Anthropic format at /v1/messages
-# - Routes determined by model prefix:
-#   * gpt-* models → OpenAI provider (passthrough, no normalization)
-#   * claude-* models → Anthropic provider (passthrough, no normalization)
-#
-# BENEFITS:
-# - Single server instance for both Claude Code and Codex
-# - Zero-copy passthrough for both formats (optimal performance)
-# - 100% API fidelity (preserves extended thinking, etc.)
-# - Sub-millisecond overhead for both dialects
-#
-# This is ideal for development environments or when you need a unified
-# gateway that supports both OpenAI and Anthropic clients simultaneously.
+# Claude Code OAuth, Codex ChatGPT OAuth and OpenAI API keys share this listener.
+# Client credentials determine the upstream for shared endpoints.
 
 # Server configuration
 host: "127.0.0.1"
 port: 8081
+# public_base_url: "https://proxy.example.com:8443"
+
+# Optional trusted upstream overrides for ChatGPT and OAuth.
+# codex:
+#   chatgpt_base_url: "https://chatgpt.com/backend-api"
+#   codex_base_url: "https://chatgpt.com/backend-api/codex"
+#   oauth_base_url: "https://auth.openai.com/oauth"
 
 # HTTP server settings (optional - controls server-side HTTP/TCP behavior)
 # Uncomment to customize from defaults
@@ -57,26 +50,10 @@ providers:
   # OpenAI provider - passthrough for gpt-* models
   openai:
     enabled: true
-    # Configured for Codex CLI (ChatGPT Plus/Pro auth via ~/.codex/auth.json).
-    # codex_auth makes LunaRoute masquerade as the Codex CLI (User-Agent:
-    # codex_cli_rs/..., originator: codex_cli_rs) so ChatGPT-issued tokens
-    # are accepted.
-    base_url: "https://chatgpt.com/backend-api/codex"
+    base_url: "https://api.openai.com/v1"
+    # Codex supplies its own OAuth token and account ID after codex login.
     codex_auth:
-      enabled: true
-    #
-    # --- Alternative: api.openai.com with a plain API key ---
-    # If you have a regular OPENAI_API_KEY (not a ChatGPT-Plus subscription),
-    # swap the three lines above for:
-    #   base_url: "https://api.openai.com/v1"
-    # and drop the codex_auth block.
-    #
-    # WARNING — Linux: Cloudflare in front of chatgpt.com fingerprints the
-    # TLS JA3 signature of the proxy's rustls stack and can return 403. This
-    # affects the native Codex CLI on Linux too (openai/codex#17860). macOS
-    # tends to work because the native Codex binary uses system TLS with a
-    # browser-like fingerprint. If you hit 403s on Linux, fall back to
-    # api.openai.com + a regular API key.
+      enabled: false
 
   # Anthropic provider - passthrough for claude-* models
   anthropic:
@@ -122,7 +99,7 @@ session_recording:
     path: "~/.lunaroute/sessions.db"
     max_connections: 10
 
-  # JSONL backend - full request/response recording
+  # JSONL session events
   jsonl:
     enabled: true
     directory: "~/.lunaroute/sessions"
@@ -139,7 +116,7 @@ ui:
 
 # Example usage:
 #
-# 1. Set environment variables:
+# 1. Optional fallback credentials for API key clients:
 #    export OPENAI_API_KEY="sk-..."
 #    export ANTHROPIC_API_KEY="sk-ant-..."
 #
@@ -157,14 +134,11 @@ ui:
 #    # Claude Code will send requests to /v1/messages
 #    # Routed to Anthropic provider (passthrough, no normalization)
 #
-# 5. Test with Codex (OpenAI Responses API):
-#    # NOTE: Codex v0.47.0 has known issues with OPENAI_BASE_URL environment variable.
-#    # You may need to configure Codex via config.toml instead. See openai-proxy-with-recording.yaml
-#    # for an example of Codex configuration.
-#    export OPENAI_BASE_URL=http://localhost:8081
-#    codex exec "what is 2+2"
-#    # Sends requests to /responses (Responses API)
-#    # Routed to OpenAI provider (passthrough, no normalization)
+# 5. Use your HTTPS origin in the top-level settings of ~/.codex/config.toml.
+#    openai_base_url = "https://proxy.example.com:8443/backend-api/codex"
+#    chatgpt_base_url = "https://proxy.example.com:8443/backend-api/"
+#    codex login
+#    codex exec "reply with PONG"
 #
 # 6. Test Claude model with Anthropic format (passthrough):
 #    curl http://localhost:8081/v1/messages \

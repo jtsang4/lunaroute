@@ -170,7 +170,9 @@ Once running, the server exposes:
 ### Main API
 - `POST /v1/messages` - Anthropic-compatible endpoint (Anthropic or Both dialect)
 - `POST /v1/chat/completions` - OpenAI-compatible endpoint (OpenAI or Both dialect)
-- `POST /v1/responses` - OpenAI responses endpoint (OpenAI or Both dialect)
+- `POST` or WebSocket `GET` on `/backend-api/codex/responses`, `/responses` and `/v1/responses`
+- `/backend-api/*` for [Codex with ChatGPT](../../README.md#codex-with-chatgpt), including models and usage
+- `POST /oauth/token` and `POST /oauth/revoke` for optional Codex OAuth overrides
 - `GET /v1/models` - Models endpoint (OpenAI or Both dialect)
 - `GET /healthz` - Liveness check
 - `GET /readyz` - Readiness check (includes provider status)

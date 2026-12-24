@@ -88,7 +88,7 @@ lunaroute-server --config examples/configs/claude-code-proxy-with-recording.yaml
 # Or dual-dialect mode (serves both Claude Code AND Codex simultaneously)
 lunaroute-server --config examples/configs/dual-dialect-passthrough.yaml
 # Now you can use both: export ANTHROPIC_BASE_URL=http://localhost:8081
-# And also: export OPENAI_BASE_URL=http://localhost:8081
+# For Codex with ChatGPT, use the two top-level TOML settings in the README.
 ```
 
 **📝 Note:** No dialect or bypass-provider setting is needed for normal Claude Code use. Both protocols are enabled by default, and Claude auxiliary requests such as `/v1/messages/count_tokens` are routed to Anthropic. An optional `api_key: "${ANTHROPIC_API_KEY}"` supplies credentials for requests without client authentication.

@@ -13,8 +13,8 @@ lunaroute-server --config examples/configs/dual-dialect-passthrough.yaml
 # Point Claude Code to the proxy
 export ANTHROPIC_BASE_URL=http://localhost:8081
 
-# Point Codex CLI to the same proxy
-export OPENAI_BASE_URL=http://localhost:8081
+# OpenAI API key clients
+export OPENAI_BASE_URL=http://localhost:8081/v1
 
 # Both tools work simultaneously through the same proxy!
 ```
@@ -22,7 +22,7 @@ export OPENAI_BASE_URL=http://localhost:8081
 **Features:**
 - **Dual-dialect mode**: Accepts both OpenAI (`/v1/chat/completions`) and Anthropic (`/v1/messages`) formats
 - **Dual passthrough**: Zero normalization overhead for both formats
-- **Codex authentication**: Automatic auth from `~/.codex/auth.json`
+- **Codex authentication**: [ChatGPT login with client credentials](#openai-codex-cli-integration)
 - **Claude Code compatibility**: Forwards client's `x-api-key` header
 - **Session recording**: Full JSONL logs + SQLite analytics
 - **Web UI**: Browse sessions at http://localhost:8082
@@ -120,19 +120,11 @@ OpenAI-compatible proxy server with Codex CLI support.
 # Option 1: Use environment variable
 OPENAI_API_KEY=sk-... lunaroute-server --config examples/configs/openai-proxy.yaml
 
-# Option 2: Use with OpenAI Codex CLI (automatic auth from ~/.codex/auth.json)
+# Option 2: Let clients supply credentials
 lunaroute-server --config examples/configs/openai-proxy.yaml
-export OPENAI_BASE_URL=http://localhost:8081/v1
-codex exec "help me debug this function"
 ```
 
-**Features:**
-- Accepts OpenAI format requests
-- Routes to OpenAI provider
-- **Codex CLI integration** - Automatic auth from `~/.codex/auth.json`
-- **Account ID header injection** for proper Codex routing
-- Request logging enabled
-- Works with all Codex commands (exec, chat, eval)
+See [Codex CLI integration](#openai-codex-cli-integration) for ChatGPT login.
 
 ### `development.yaml`
 Full-featured development setup.
@@ -173,24 +165,14 @@ All configurations support:
 
 ### OpenAI Codex CLI Integration
 
-LunaRoute provides automatic authentication for Codex CLI users:
+Run `codex login` and select ChatGPT. Use your deployed HTTPS origin for both endpoints.
 
-1. **No API key needed** - Reads from `~/.codex/auth.json` automatically
-2. **Account ID injection** - Adds `chatgpt-account-id` header from your profile
-3. **Zero configuration** - Just point Codex at the proxy
-
-Example:
 ```bash
-# Start LunaRoute (no OPENAI_API_KEY needed!)
-lunaroute-server --config examples/configs/openai-proxy.yaml
-
-# Point Codex to the proxy
-export OPENAI_BASE_URL=http://localhost:8081/v1
-
-# Use Codex normally
-codex exec "what is 2+2"
-codex chat
+codex -c 'openai_base_url="https://proxy.example.com/backend-api/codex"' \
+      -c 'chatgpt_base_url="https://proxy.example.com/backend-api/"' exec "reply with PONG"
 ```
+
+The [setup guide](../../README.md#codex-with-chatgpt) covers permanent settings, API keys and optional token refresh.
 
 ### API Endpoints
 - `POST /v1/messages` - Anthropic-compatible endpoint
